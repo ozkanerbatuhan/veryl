@@ -56,23 +56,20 @@ jobs:
         run: cargo test --locked --target ${{ matrix.target }} $OPT -p veryl-simulator --lib --no-run
       - name: Machine code tests
         run: cargo test --locked --target ${{ matrix.target }} $OPT -p veryl-simulator --lib -- backend::native backend::lir
-      # Tells what the backend breaks from what already fails without it.
-      - name: Library tests without the backend
-        if: success() || failure()
-        env:
-          VERYL_NATIVE_PROTO: "0"
-        run: cargo test --locked --target ${{ matrix.target }} $OPT -p veryl-simulator --lib
       - name: Library tests with the backend
         if: success() || failure()
         run: cargo test --locked --target ${{ matrix.target }} $OPT -p veryl-simulator --lib
 
-  heliodor:
+  speed:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
+    env:
+      # The last version with the C and Cranelift backends.
+      BASE: d356b28aaa30ee087a805e3981325fcf43a0fe4e
     defaults:
       run:
         shell: bash
@@ -80,33 +77,34 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Get the design
-        run: git submodule update --init --recursive testcases/heliodor
+      - name: Get the design and the base
+        run: |
+          git submodule update --init --recursive testcases/heliodor
+          git fetch --depth 1 origin $BASE
+          git worktree add --detach base $BASE
       - name: Setup Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-      - name: Build veryl
-        run: cargo build --locked --profile release-verylup --bin veryl
-      - name: Test without the backend
-        working-directory: testcases/heliodor
-        env:
-          VERYL_NATIVE_PROTO: "0"
-        run: time ../../target/release-verylup/veryl test --backend cranelift
-      - name: Test with the backend
+      - name: Build both versions
+        run: |
+          mkdir bin
+          cargo build --locked --profile release-verylup --bin veryl
+          cp target/release-verylup/veryl* bin/
+          (cd base && cargo build --locked --profile release-verylup --bin veryl --target-dir ../target)
+          mkdir bin/base
+          cp target/release-verylup/veryl* bin/base/
+      - name: Machine
+        run: |
+          cc --version || true
+          gcc --version || true
+          lscpu 2>/dev/null || sysctl -n machdep.cpu.brand_string hw.ncpu 2>/dev/null || wmic cpu get name || true
+      - name: Speed
+        run: |
+          py=$(command -v python3 || command -v python)
+          "$py" .github/native/circuits.py speed
+          "$py" .github/native/speed.py bin/veryl bin/base/veryl testcases/heliodor speed
+      - name: All tests of the design
         if: success() || failure()
         working-directory: testcases/heliodor
-        env:
-          VERYL_NATIVE_PROTO_DIAG: "1"
-        run: |
-          rm -rf .build
-          rc=0
-          time ../../target/release-verylup/veryl test --backend cranelift > ../native.log 2>&1 || rc=$?
-          grep -v 'native-proto' ../native.log | tail -40
-          made=$(grep -c 'native-proto\] ok' ../native.log || true)
-          echo "functions made: $made"
-          echo "refused:"
-          grep -o 'native-proto\] refused.*' ../native.log | sort | uniq -c | sort -rn | head -20 || true
-          # A run that quietly fell back proves nothing.
-          [ "$made" -gt 0 ] || exit 1
-          exit $rc
+        run: time ../../bin/veryl test
