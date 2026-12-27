@@ -18,8 +18,8 @@
 //! - `CompiledBlock`s bake absolute offsets into machine code and can only be
 //!   shifted by their uniform `comb_delta_bytes`, so every comb byte a block
 //!   touches merges into one rigid unit (`cb_comb_span`).  Blocks cloned
-//!   across instances by a single delta (`try_compile_inst_chunks`,
-//!   `DutReuseCache`) stay sound for the same reason.
+//!   across instances by a single delta (`DutReuseCache`) stay sound for the
+//!   same reason.
 //! - Offsets that appear in statements but in no variable's meta (function
 //!   per-call-site body copies allocate straight from `comb_total_bytes`) are
 //!   promoted to units extending to the next known boundary, so no live byte
@@ -28,9 +28,8 @@
 //! Bytes belonging to no unit and referenced nowhere (alignment padding) are
 //! genuinely dead: they are NOT placed, so the permuted layout packs tighter
 //! than the original.  Space past `buffer_end` up to the old total stays
-//! usable by later allocations (`cond_hoist_transform` bumps from
-//! `comb_total_bytes`, which the caller keeps at least as large as
-//! `buffer_end`).
+//! usable by later allocations, which bump from `comb_total_bytes`: the caller
+//! keeps it at least as large as `buffer_end`.
 
 use crate::HashMap;
 use crate::ir::event::Event;
@@ -113,15 +112,8 @@ pub struct LayoutInputs {
     pub extra_offsets: Vec<VarOffset>,
 }
 
-/// Whether the parent compiles the statements of its instances, not code
-/// each of them built.
-pub fn expands(config: &crate::ir::Config) -> bool {
-    enabled(config.use_4state)
-        || config.use_4state && crate::ir::opt::dataflow::cells_take_4state(config)
-}
-
 /// Default-on for 2-state storage; `VERYL_COMB_LAYOUT=0` opts out.  Off on
-/// wasm, which has no AOT-C backend to profit from the reordering.
+/// wasm, which has no compiled code to profit from the reordering.
 pub fn enabled(use_4state: bool) -> bool {
     if cfg!(target_family = "wasm") {
         return false;
@@ -170,34 +162,6 @@ pub fn collect_meta_units_tree(
     for child in node.children.iter() {
         collect_meta_units_tree(child, use_4state, out);
     }
-}
-
-/// Expand every top-level `CompiledBlock` back to its pre-JIT originals
-/// (inst-chunk CBs replace whole statement lists, so top level is exhaustive).
-///
-/// A CB's baked artifact freezes its entire touched span into one rigid
-/// unit.  The expanded originals remap freely; the normal chunk compilation
-/// downstream (the pipeline's chunks for comb, the caller's
-/// `try_jit` for events) rebuilds artifacts from the remapped statements,
-/// trading one redundant inst-chunk compile per process for a
-/// variable-granular schedule.
-pub fn expand_compiled_blocks(stmts: &mut Vec<ProtoStatement>) {
-    if !stmts
-        .iter()
-        .any(|s| matches!(s, ProtoStatement::CompiledBlock(_)))
-    {
-        return;
-    }
-    let mut out = Vec::with_capacity(stmts.len());
-    for s in stmts.drain(..) {
-        match s {
-            ProtoStatement::CompiledBlock(cb) if !cb.shared => out.extend(
-                std::sync::Arc::try_unwrap(cb.original_stmts).unwrap_or_else(|a| (*a).clone()),
-            ),
-            other => out.push(other),
-        }
-    }
-    *stmts = out;
 }
 
 /// The comb byte span a `CompiledBlock` touches (side tables + pre-JIT
@@ -779,13 +743,6 @@ fn rigid_shift(cb: &mut CompiledBlockStatement, sched: &CombLayoutSchedule) {
     }
     for s in std::sync::Arc::make_mut(&mut cb.original_stmts) {
         s.adjust_offsets(0, delta);
-    }
-    for (ins, outs) in std::sync::Arc::make_mut(&mut cb.stmt_deps) {
-        for off in ins.iter_mut().chain(outs.iter_mut()) {
-            if let VarOffset::Comb(o) = off {
-                *off = VarOffset::Comb(*o + delta);
-            }
-        }
     }
 }
 

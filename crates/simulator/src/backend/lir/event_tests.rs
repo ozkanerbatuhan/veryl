@@ -1,5 +1,6 @@
-use crate::backend::cranelift::runtime::{build_binary_marked, place_words, word_event};
-use crate::backend::lir::{Step, convert, convert_code, event};
+use crate::backend::jit::runtime::{hold_dirty_sink, place_words, word_event, word_shared_event};
+use crate::backend::lir::{Instance, Shared, Step, convert, convert_code, event, input_at};
+use crate::backend::native::runs::Runs;
 use crate::ir::opt::dataflow::{EventMarks, StoreMarks};
 use crate::ir::variable::native_bytes;
 use crate::ir::write_log::{
@@ -7,7 +8,7 @@ use crate::ir::write_log::{
     write_log_reserve,
 };
 use crate::ir::{
-    Config, ExpressionContext, Op, ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoCaseArm,
+    ExpressionContext, Op, ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoCaseArm,
     ProtoCaseStatement, ProtoDynamicBitSelect, ProtoExpression, ProtoForBound, ProtoForRange,
     ProtoForStatement, ProtoIfStatement, ProtoStatement, ProtoSystemFunctionCall, Value, VarOffset,
 };
@@ -22,7 +23,11 @@ fn build_word_event(
     four: bool,
     movable: bool,
 ) -> Option<(crate::FuncPtr, Option<memmap2::Mmap>)> {
-    place_words(&word_event(proto, &[], marks, four, movable)?, &[], proto)
+    place_words(
+        &word_event(proto, &[], &[], marks, four, movable, Runs::Unknown)?,
+        &[],
+        proto,
+    )
 }
 
 struct Rng(u64);
@@ -47,6 +52,8 @@ const PLAIN: usize = 11;
 /// Runs of equal variables that are also elements of an array, by first
 /// variable and length. The registers of the last have no next slot.
 const ARRAYS: [(usize, usize); 3] = [(11, 4), (15, 3), (18, 3)];
+/// The single bits, also written as elements.
+const BITS: (usize, usize) = (0, 2);
 const HUGE: usize = 21;
 const COUNTERS: usize = 22;
 
@@ -94,8 +101,7 @@ struct Gen {
     /// in an event always has the slot.
     written: u32,
     loops: usize,
-    /// Whether to leave loops early and print, which the path without the LIR
-    /// does not take.
+    /// Whether to leave loops early and print.
     more: bool,
     /// A variable and an array most of the code touches, so that accesses
     /// meet.
@@ -617,11 +623,10 @@ impl Gen {
                 })
             }
             5 if depth > 0 => ProtoStatement::SequentialBlock(self.body(depth - 1)),
-            // The two one-bit variables as an array.
             6 => ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
                 dst_base: VarOffset::Comb(0),
                 dst_stride: 1,
-                dst_num_elements: 2,
+                dst_num_elements: BITS.1,
                 dst_index_expr: self.read(1, None),
                 dst_width: 1,
                 select: None,
@@ -681,23 +686,13 @@ unsafe extern "C" fn reserve(log: *mut WriteLogBuffer, narrow: u32, wide: u32) {
 }
 
 impl Event {
-    fn build(
-        stmts: &[ProtoStatement],
-        lir: bool,
-        marks: &StoreMarks,
-        use_4state: bool,
-    ) -> Option<Self> {
-        let marks = Some(marks.clone());
-        let built = if lir {
-            build_word_event(stmts, marks, use_4state, false)
-        } else {
-            let config = Config {
-                use_4state,
-                ..Config::default()
-            };
-            build_binary_marked(&config, stmts.to_vec(), false, marks)
-        };
-        built.map(|(f, _keep)| Event { f, _keep })
+    fn build(stmts: &[ProtoStatement], marks: &StoreMarks, four: bool) -> Option<Self> {
+        let spans = marks.comb.iter().chain(&marks.ff);
+        let last = spans.flat_map(|s| &s.2).map(|w| w.0 as usize).max();
+        let words = last.map_or(1, |w| w + 1);
+        hold_dirty_sink(words);
+        build_word_event(stmts, Some(marks.clone()), four, false)
+            .map(|(f, _keep)| Event { f, _keep })
     }
 
     fn run(&self, ff: &[u8], comb: &[u8]) -> Outcome {
@@ -760,8 +755,7 @@ fn interpret(
 }
 
 /// Random events leave the same storage and log as the interpreter, and mark
-/// the readers of what changed, and of nothing the path without the LIR sees
-/// no change of.
+/// the readers of what changed, and of nothing else that is written once.
 #[test]
 fn events_keep_their_meaning() {
     check_seeds(false);
@@ -774,19 +768,18 @@ fn events_keep_their_meaning_with_unknown_bits() {
 
 fn check_seeds(four: bool) {
     let first: u64 = std::env::var("VERYL_TEST_SEED").map_or(1, |s| s.parse().unwrap());
-    let marks = std::sync::atomic::AtomicUsize::new(0);
+    let quiet = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for part in 0..8 {
-            let (marks, first) = (&marks, first + part * 20);
+            let (quiet, first) = (&quiet, first + part * 20);
             s.spawn(move || {
                 let n = check_events(first..first + 20, four);
-                marks.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                quiet.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
             });
         }
     });
-    // The path without the LIR does not take every shape.
-    let marks = marks.into_inner();
-    assert!(four || marks > 20, "marks of only {marks} events compared");
+    let quiet = quiet.into_inner();
+    assert!(quiet > 200, "only {quiet} writes changed nothing");
 }
 
 /// `stmts` with one statement less, or one compound statement replaced by
@@ -847,10 +840,59 @@ fn smaller(stmts: &[ProtoStatement]) -> Vec<Vec<ProtoStatement>> {
     out
 }
 
-/// Returns how many of the events had their marks compared too.
+/// How often `stmts` write each variable at most, in the comb and in the FFs.
+/// What a loop writes counts as written more than once.
+fn writes(stmts: &[ProtoStatement], offs: &[isize], size: usize) -> [[usize; WIDTHS.len()]; 2] {
+    type Counts = [[usize; WIDTHS.len()]; 2];
+    let mut n: Counts = Default::default();
+    let join = |a: Counts, b: Counts, f: fn(usize, usize) -> usize| {
+        [0, 1].map(|i| std::array::from_fn(|k| f(a[i][k], b[i][k])))
+    };
+    let sum: fn(usize, usize) -> usize = |a, b| a + b;
+    let var = |o: VarOffset| {
+        let at = o.raw() % size as isize;
+        let k = offs.iter().position(|&x| x == at).expect("a variable");
+        (o.is_ff() as usize, k)
+    };
+    for s in stmts {
+        let inside = |b: &[ProtoStatement]| writes(b, offs, size);
+        match s {
+            ProtoStatement::Assign(a) => {
+                let (i, k) = var(a.dst);
+                n[i][k] += 1;
+            }
+            ProtoStatement::AssignDynamic(a) => {
+                let (i, k) = var(a.dst_base);
+                n[i][k..k + a.dst_num_elements]
+                    .iter_mut()
+                    .for_each(|c| *c += 1);
+            }
+            ProtoStatement::SequentialBlock(b) => n = join(n, inside(b), sum),
+            ProtoStatement::If(x) => {
+                let one = join(inside(&x.true_side), inside(&x.false_side), usize::max);
+                n = join(n, one, sum);
+            }
+            ProtoStatement::Case(x) => {
+                let arms = x.arms.iter().map(|a| inside(&a.body));
+                let one = arms.fold(inside(&x.default), |a, b| join(a, b, usize::max));
+                n = join(n, one, sum);
+            }
+            ProtoStatement::For(x) => {
+                let (i, k) = var(x.var_offset);
+                n[i][k] += 2;
+                let body = inside(&x.body);
+                n = join(join(n, body, sum), body, sum);
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Returns how many of the variables written once stayed as they were.
 fn check_events(seeds: std::ops::Range<u64>, four: bool) -> usize {
     let (offs, size) = offsets(four);
-    let mut marks = 0;
+    let mut quiet = 0;
     for seed in seeds {
         let mut g = Gen {
             r: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
@@ -885,7 +927,7 @@ fn check_events(seeds: std::ops::Range<u64>, four: bool) -> usize {
             })
             .collect();
         match check_event(&stmts, &inputs, four) {
-            Ok(compared) => marks += usize::from(compared),
+            Ok(n) => quiet += n,
             Err(mut why) => {
                 while let Some((s, w)) = smaller(&stmts)
                     .into_iter()
@@ -897,16 +939,18 @@ fn check_events(seeds: std::ops::Range<u64>, four: bool) -> usize {
             }
         }
     }
-    marks
+    quiet
 }
 
-/// Whether the marks were compared too, or what went wrong.
+/// How many variables written once stayed as they were, or what went wrong.
 fn check_event(
     stmts: &[ProtoStatement],
     inputs: &[(Vec<u8>, Vec<u8>)],
     four: bool,
-) -> Result<bool, String> {
-    let (offs, _) = offsets(four);
+) -> Result<usize, String> {
+    let (offs, size) = offsets(four);
+    let written = writes(stmts, &offs, size);
+    let mut quiet = 0;
     let spans = |base: usize| {
         WIDTHS
             .iter()
@@ -923,21 +967,16 @@ fn check_event(
     let marks: StoreMarks = Arc::new(EventMarks {
         comb: spans(0),
         ff: spans(32),
+        gates: Default::default(),
     });
-    let build = |lir| {
-        let run = std::panic::AssertUnwindSafe(|| Event::build(stmts, lir, &marks, four));
-        std::panic::catch_unwind(run).map_err(|_| format!("panic, lir {lir}"))
-    };
     super::convert_event(stmts, four, true).map_err(|e| format!("not converted: {e}"))?;
-    let lir = build(true)?.ok_or("not compiled")?;
-    // The other path does not take every shape.
-    // One that panics counts as not taken.
-    // It marks nothing for a register's x and z bits.
+    let run = std::panic::AssertUnwindSafe(|| Event::build(stmts, &marks, four));
+    let event = std::panic::catch_unwind(run).map_err(|_| "panic")?;
+    let event = event.ok_or("not compiled")?;
     let elsewhere = build_word_event(stmts, None, four, true).ok_or("not movable")?;
-    let plain = (!four).then(|| build(false).unwrap_or(None)).flatten();
     for (ff, comb) in inputs {
         let (want_ff, want_comb, printed) = interpret(stmts, ff, comb, four);
-        let got = lir.run(ff, comb);
+        let got = event.run(ff, comb);
         if got.printed != printed {
             return Err(format!("printed {:?}, not {printed:?}", got.printed));
         }
@@ -963,12 +1002,6 @@ fn check_event(
         if got.dirty[1] != 0 {
             return Err("marks outside".into());
         }
-        // Its marks say nothing where its values are wrong.
-        let marked = plain
-            .as_ref()
-            .map(|p| p.run(ff, comb))
-            .filter(|p| p.ff == want_ff && p.comb == want_comb)
-            .map(|p| p.dirty[0]);
         for (k, (&w, &o)) in WIDTHS.iter().zip(&offs).enumerate() {
             let r = o as usize..o as usize + stored(w, four);
             let size = comb.len();
@@ -985,24 +1018,209 @@ fn check_event(
             if k == 5 {
                 continue;
             }
-            let is = |bit: usize| got.dirty[0] >> bit & 1 == 1;
-            if comb[r.clone()] != got.comb[r.clone()] && !is(k) {
-                return Err(format!("comb {k} unmarked"));
+            // Writes to an element picked at run time mark for the array.
+            let mut arrays = ARRAYS.into_iter().chain([BITS]);
+            let array = arrays.find(|a| (a.0..a.0 + a.1).contains(&k));
+            let (from, n) = array.unwrap_or((k, 1));
+            let end = offs[from + n - 1] as usize + stored(WIDTHS[from + n - 1], four);
+            let all = offs[from] as usize..end;
+            let bytes = [
+                ("comb", &comb[..], &got.comb[..]),
+                ("ff", &ff[..], &got.ff[..]),
+            ];
+            for (i, (name, old, new)) in bytes.into_iter().enumerate() {
+                let marked = got.dirty[0] >> (32 * i + k) & 1 == 1;
+                if old[r.clone()] != new[r.clone()] && !marked {
+                    return Err(format!("{name} {k} unmarked"));
+                }
+                // One written again may have changed on the way.
+                let once = written[i][k] == 1;
+                if written[i][k] == 0 && marked {
+                    return Err(format!("{name} {k} marked, not written"));
+                }
+                if once && old[all.clone()] == new[all.clone()] {
+                    if marked {
+                        return Err(format!("{name} {k} marked, not changed"));
+                    }
+                    quiet += 1;
+                }
             }
-            if ff[r.clone()] != got.ff[r] && !is(32 + k) {
-                return Err(format!("ff {k} unmarked"));
-            }
-        }
-        // A counter changes on the way even where it ends as it was, and an
-        // element is compared with what a dropped store would have replaced.
-        let loose = 3 << COUNTERS | 0x3ff << PLAIN | 3;
-        if let Some(m) = marked
-            && got.dirty[0] & !m & !loose != 0
-        {
-            return Err(format!("marks {:x}, not {m:x}", got.dirty[0]));
         }
     }
-    Ok(plain.is_some())
+    Ok(quiet)
+}
+
+/// One function for the instances of a template does in each what the
+/// instance's own statements do.
+#[test]
+fn a_shared_body_does_what_each_instance_does() {
+    let mut taken = [0; 2];
+    for four in [false, true] {
+        for seed in 0..150 {
+            taken[four as usize] += check_shared(seed, four) as usize;
+        }
+    }
+    assert!(taken.iter().all(|&n| n > 60), "{taken:?}");
+}
+
+/// Whether the body took an input from outside too.
+fn check_shared(seed: u64, four: bool) -> bool {
+    const PLACES: usize = 3;
+    let (offs, size) = offsets(four);
+    let mut g = Gen {
+        r: Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        offs: offs.clone(),
+        size,
+        four,
+        written: 0,
+        loops: 0,
+        more: seed.is_multiple_of(2),
+        hot: (seed as usize % PLAIN, seed as usize % 3),
+    };
+    let mut stmts: Vec<ProtoStatement> = (0..6).map(|_| g.stmt(2)).collect();
+    let (mut ins, mut outs) = (Vec::new(), Vec::new());
+    for s in &stmts {
+        s.gather_variable_offsets(&mut ins, &mut outs);
+    }
+    // The statements name the middle place, so that one instance is before it.
+    let (ff_step, comb_step) = (2 * size as isize, size as isize);
+    for s in &mut stmts {
+        s.adjust_offsets(ff_step, comb_step);
+    }
+    let back = !seed.is_multiple_of(3);
+    let moves: Vec<isize> = if back { vec![-1, 0, 1] } else { vec![0, 1] };
+    let from_ff = g.r.below(2) == 0;
+    let input = (2..PLAIN).find(|&k| {
+        let own = VarOffset::Comb(offs[k]);
+        stored(WIDTHS[k], four) <= 64 && ins.contains(&own) && !outs.contains(&own)
+    });
+    let own = input.map(|k| VarOffset::Comb(offs[k] + comb_step));
+    // Past the places there is room for what the instances take from outside.
+    let outside = |m: isize| {
+        let step = if from_ff { ff_step } else { comb_step };
+        PLACES as isize * step + 64 * (m + 1)
+    };
+    let of = Shared {
+        inputs: own.iter().map(|&o| (o, from_ff)).collect(),
+        instances: moves
+            .iter()
+            .map(|&m| Instance {
+                ff: m * ff_step,
+                comb: m * comb_step,
+                inputs: own.iter().map(|_| outside(m)).collect(),
+            })
+            .collect(),
+    };
+    let mut body = stmts.clone();
+    let map = own.iter().map(|&o| (o, input_at(0))).collect();
+    body.iter_mut().for_each(|s| s.remap_offsets(&map));
+
+    // Readers at the same distance everywhere, others that are not, and some
+    // that only one place has.
+    let mut spans = |step: isize, bit: usize| {
+        let mut all = Vec::new();
+        for place in 0..PLACES {
+            for (k, (&w, &o)) in WIDTHS.iter().zip(&offs).enumerate() {
+                let at = (place as isize * step + o) as u32;
+                let mut words = Vec::new();
+                if g.r.below(8) == 0 {
+                    words.push((g.r.below(2) as u32, 1 << g.r.below(64)));
+                }
+                if (k + place) % 7 != 0 {
+                    words.push((4 + 3 * place as u32, 1u64 << (bit + k)));
+                }
+                if k % 3 == 0 {
+                    words.push((6 + 3 * place as u32, 1u64 << (bit + k + place)));
+                }
+                if !words.is_empty() {
+                    all.push((at, at + stored(w, four) as u32, words));
+                }
+            }
+        }
+        all
+    };
+    let marks: StoreMarks = Arc::new(EventMarks {
+        comb: spans(comb_step, 0),
+        ff: spans(ff_step, 32),
+        gates: Default::default(),
+    });
+    const WORDS: usize = 16;
+    hold_dirty_sink(WORDS);
+    let shared = |marks| {
+        let code = word_shared_event(&body, &of, marks, four)?;
+        place_words(&code, &[], &body)
+    };
+    let quiet = shared(None);
+    let Some(shared) = shared(Some(marks.clone())) else {
+        // An array over the input's own storage keeps it there.
+        assert!(input.is_some(), "seed {seed}: not compiled");
+        return false;
+    };
+    let mut fill = |n: usize| -> Vec<u8> {
+        let mut all = vec![0u8; n];
+        for (&w, &o) in WIDTHS.iter().zip(&offs) {
+            for at in (o as usize..n).step_by(size) {
+                // Unknown bits stay clear.
+                for i in (0..w).filter(|i| at + i / 8 < n) {
+                    all[at + i / 8] |= (g.r.below(2) as u8) << (i % 8);
+                }
+            }
+        }
+        all
+    };
+    let room = 64 * PLACES;
+    let mut ff = fill(PLACES * 2 * size);
+    let mut comb = fill(PLACES * size);
+    ff.resize(ff.len() + room, 0);
+    comb.resize(comb.len() + room, 0);
+    if let Some(k) = input {
+        for &m in &moves {
+            let to = outside(m) as usize;
+            let w = WIDTHS[k];
+            let buffer = if from_ff { &mut ff } else { &mut comb };
+            for i in 0..w {
+                buffer[to + i / 8] |= (g.r.below(2) as u8) << (i % 8);
+            }
+        }
+    }
+    let run = |f: crate::FuncPtr, by: isize, marked: bool| {
+        let (mut ff, mut comb, mut dirty) = (ff.clone(), comb.clone(), vec![0u64; WORDS]);
+        let mut log = WriteLogBuffer::with_capacity(2, 2);
+        log.reserve = reserve;
+        if marked {
+            log.df_dirty = dirty.as_mut_ptr();
+        }
+        output_buffer::enable();
+        let to = &mut log as *mut _ as *mut u8;
+        // SAFETY: the statements address only the two buffers.
+        unsafe { f(ff.as_ptr(), comb.as_mut_ptr(), to, by) };
+        ff_commit_from_log(&mut ff, &log);
+        (ff, comb, dirty, output_buffer::take())
+    };
+    for (i, &m) in moves.iter().enumerate() {
+        let mut own_stmts = stmts.clone();
+        for s in &mut own_stmts {
+            s.adjust_offsets(m * ff_step, m * comb_step);
+            if let Some(k) = input {
+                let here = VarOffset::Comb(offs[k] + (m + 1) * comb_step);
+                let there = VarOffset::new(from_ff, outside(m));
+                s.remap_offsets(&[(here, there)].into_iter().collect());
+            }
+        }
+        for (f, marks) in [(Some(&shared), Some(marks.clone())), (quiet.as_ref(), None)] {
+            let marked = marks.is_some();
+            let alone = build_word_event(&own_stmts, marks, four, false).expect("compiles");
+            let want = run(alone.0, 0, marked);
+            let got = run(f.expect("compiles").0, i as isize, marked);
+            assert!(
+                got == want,
+                "seed {seed} instance {i} marked {marked}: {:x?}, not {:x?}: {stmts:#?}",
+                got.2,
+                want.2
+            );
+        }
+    }
+    input.is_some()
 }
 
 /// A value whose own store is dropped is still the one read before a branch
@@ -1050,15 +1268,58 @@ fn a_value_used_after_a_branch_is_read_before_it() {
     let marks: StoreMarks = Arc::new(EventMarks {
         comb: vec![],
         ff: vec![],
+        gates: Default::default(),
     });
     let mut comb = vec![0u8; size];
     comb[offs[0] as usize] = 1;
     comb[b as usize] = 7;
-    let got = Event::build(&stmts, true, &marks, false)
+    let got = Event::build(&stmts, &marks, false)
         .unwrap()
         .run(&vec![0; 2 * size], &comb);
     assert_eq!(got.ff[a as usize], 7);
     assert_eq!((got.comb[a as usize], got.comb[b as usize]), (9, 5));
+}
+
+/// A design of many cells has its readers far into the dirty buffer.
+#[test]
+fn an_event_marks_far_words() {
+    let (offs, size) = offsets(false);
+    let a = offs[6];
+    let far = (1 << 17) - 1;
+    let marks: StoreMarks = Arc::new(EventMarks {
+        comb: vec![(a as u32, a as u32 + 8, vec![(far, 4)])],
+        ff: vec![],
+        gates: Default::default(),
+    });
+    let stmts = [ProtoStatement::Assign(ProtoAssignStatement {
+        dst: VarOffset::Comb(a),
+        dst_width: 64,
+        select: None,
+        dynamic_select: None,
+        rhs_select: None,
+        expr: ProtoExpression::Value {
+            value: Value::new(9, 64, false),
+            width: 64,
+            expr_context: ctx(64),
+        },
+        dst_ff_current_offset: a,
+        comb_direct: false,
+        token: TokenRange::default(),
+    })];
+    let event = Event::build(&stmts, &marks, false).unwrap();
+    let mut dirty = vec![0u64; far as usize + 1];
+    // The second time there is no settle to mark for.
+    for to in [dirty.as_mut_ptr(), std::ptr::null_mut()] {
+        let mut comb = vec![0u8; size];
+        let mut log = WriteLogBuffer::with_capacity(2, 2);
+        log.df_dirty = to;
+        let log = &mut log as *mut _ as *mut u8;
+        // SAFETY: the statement addresses only the buffer.
+        unsafe { (event.f)(comb.as_ptr(), comb.as_mut_ptr(), log, 0) };
+        assert_eq!(comb[a as usize], 9);
+    }
+    assert_eq!(dirty.pop(), Some(4));
+    assert!(dirty.iter().all(|&w| w == 0));
 }
 
 /// The costly side of a conditional expression runs only when it is taken.
@@ -1127,13 +1388,14 @@ fn a_conditional_expression_branches_around_its_costly_side() {
         let marks: StoreMarks = Arc::new(EventMarks {
             comb: vec![],
             ff: vec![],
+            gates: Default::default(),
         });
         for c in [false, true] {
             let mut comb = vec![0u8; size];
             comb[offs[0] as usize] = c as u8;
             comb[a as usize] = 3;
             comb[b as usize] = 7;
-            let got = Event::build(&stmts, true, &marks, false)
+            let got = Event::build(&stmts, &marks, false)
                 .unwrap()
                 .run(&vec![0; 2 * size], &comb);
             let at = a as usize;
@@ -1269,10 +1531,11 @@ fn an_event_asks_room_for_every_push() {
     let marks: StoreMarks = Arc::new(EventMarks {
         comb: Vec::new(),
         ff: Vec::new(),
+        gates: Default::default(),
     });
     let mut all = Vec::new();
     let check = |stmts: &[ProtoStatement]| {
-        let event = Event::build(stmts, true, &marks, false).expect("compiles");
+        let event = Event::build(stmts, &marks, false).expect("compiles");
         let log = WriteLogBuffer::with_capacity(0, 0);
         let got = event.run_with(log, &vec![0; 2 * size], &vec![1; size]);
         // Neighbouring registers may share an entry.
@@ -1334,6 +1597,7 @@ fn neighbouring_registers_share_log_entries() {
     let marks: StoreMarks = Arc::new(EventMarks {
         comb: vec![],
         ff: vec![],
+        gates: Default::default(),
     });
     // One bit in each byte: every variable here has it.
     let ff: Vec<u8> = (0..2 * size).map(|i| (i % 3 == 0) as u8).collect();
@@ -1357,7 +1621,7 @@ fn neighbouring_registers_share_log_entries() {
     for (n, (stmts, entries)) in cases.iter().enumerate() {
         let input = [(ff.clone(), comb.clone())];
         assert!(check_event(stmts, &input, false).is_ok(), "case {n}");
-        let event = Event::build(stmts, true, &marks, false).unwrap();
+        let event = Event::build(stmts, &marks, false).unwrap();
         assert_eq!(event.run(&ff, &comb).logged, [*entries, 0], "case {n}");
     }
 }
@@ -1396,9 +1660,421 @@ fn neighbouring_fields_log_once_with_unknown_bits() {
     let marks: StoreMarks = Arc::new(EventMarks {
         comb: vec![],
         ff: vec![],
+        gates: Default::default(),
     });
-    let got = Event::build(&stmts, true, &marks, true)
-        .unwrap()
-        .run(&ff, &comb);
+    let got = Event::build(&stmts, &marks, true).unwrap().run(&ff, &comb);
     assert_eq!(got.logged, [0, 2]);
+}
+
+fn comb_var(off: usize, width: usize) -> ProtoExpression {
+    ProtoExpression::Variable {
+        var_offset: VarOffset::Comb(off as isize),
+        select: None,
+        dynamic_select: None,
+        width,
+        var_full_width: width,
+        expr_context: ctx(width),
+    }
+}
+
+/// `dst` or the bits `select` of it, from `expr` or the bits `rhs_select`.
+fn store(
+    dst: VarOffset,
+    dst_width: usize,
+    select: Option<(usize, usize)>,
+    expr: ProtoExpression,
+    rhs_select: Option<(usize, usize)>,
+) -> ProtoStatement {
+    ProtoStatement::Assign(ProtoAssignStatement {
+        dst,
+        dst_width,
+        select,
+        dynamic_select: None,
+        rhs_select,
+        expr,
+        dst_ff_current_offset: dst.raw(),
+        comb_direct: false,
+        token: TokenRange::default(),
+    })
+}
+
+/// Of a store reaching past the bytes read, only a change of those marks.
+#[test]
+fn a_store_marks_only_for_the_bytes_read() {
+    for nb in [1usize, 2, 4, 8, 16, 24] {
+        let stmt = [store(
+            VarOffset::Comb(32),
+            nb * 8,
+            None,
+            comb_var(0, nb * 8),
+            None,
+        )];
+        for read in 1..=nb {
+            let marks: StoreMarks = Arc::new(EventMarks {
+                comb: vec![(32, 32 + read as u32, vec![(0, 1)])],
+                ff: vec![],
+                gates: Default::default(),
+            });
+            let event = Event::build(&stmt, &marks, false).unwrap();
+            for changed in 0..nb {
+                let mut comb: Vec<u8> = (0..64).map(|x| x % 32 + 1).collect();
+                comb[32 + changed] ^= 0x90;
+                let got = event.run(&[0; 8], &comb);
+                assert_eq!(got.comb[..nb], got.comb[32..32 + nb]);
+                let want = [(changed < read) as u64, 0];
+                assert_eq!(
+                    got.dirty, want,
+                    "{nb} bytes, {read} read, {changed} changed"
+                );
+            }
+        }
+    }
+}
+
+/// A register's push is logged whether or not it changes the register, and
+/// marks only when it does.
+#[test]
+fn a_push_of_the_same_value_marks_nothing() {
+    let marks: StoreMarks = Arc::new(EventMarks {
+        comb: vec![],
+        ff: vec![(0, 1, vec![(0, 0b1000)])],
+        gates: Default::default(),
+    });
+    let stmt = [store(VarOffset::Ff(0), 8, None, comb_var(0, 8), None)];
+    let event = Event::build(&stmt, &marks, false).unwrap();
+    for (new, mark) in [(4, 0b1000), (3, 0)] {
+        let got = event.run(&[3; 8], &[new; 16]);
+        assert_eq!((got.ff[0], got.logged), (new, [1, 0]));
+        assert_eq!(got.dirty, [mark, 0]);
+    }
+}
+
+/// `width` bits from bit 22 of one of four elements of `source` bits at 64,
+/// picked by the three bits at 0.
+fn picked(source: usize, width: usize, stride: usize) -> ProtoExpression {
+    ProtoExpression::DynamicVariable {
+        base_offset: VarOffset::Comb(64),
+        stride: stride as isize,
+        element_native_bytes: native_bytes(source),
+        index_expr: Box::new(comb_var(0, 3)),
+        num_elements: 4,
+        select: Some((width + 21, 22)),
+        dynamic_select: None,
+        width,
+        expr_context: ctx(width),
+    }
+}
+
+/// A slice of an element picked at run time is the element's own bits, or
+/// zeros (unknown in four states) where there is no such element.
+#[test]
+fn a_slice_of_a_picked_wide_element_is_its_bits() {
+    for four in [false, true] {
+        for width in [1, 64, 65, 128, 129, 189, 256] {
+            for source in [320, 4096, 65536] {
+                let (nb, out) = (native_bytes(source), native_bytes(width));
+                let (stride, base) = (stored(source, four), 64);
+                let dst = base + 4 * stride;
+                let element = picked(source, width, stride);
+                let stmt = [store(
+                    VarOffset::Comb(dst as isize),
+                    width,
+                    None,
+                    element,
+                    None,
+                )];
+                let event = build_word_event(&stmt, None, four, false).expect("compiles");
+                let mut comb: Vec<u8> = (0..dst + 2 * out)
+                    .map(|i| (i as u8).wrapping_mul(37).wrapping_add(0x5a))
+                    .collect();
+                for (index, unknown) in [(0, 0), (4, 0), (3, 0), (7, 0), (1, 4)] {
+                    comb[..2].copy_from_slice(&[index, if four { unknown } else { 0 }]);
+                    let ff = [0u64; 1];
+                    let mut log = WriteLogBuffer::with_capacity(2, 2);
+                    let log = &mut log as *mut _ as *mut u8;
+                    // SAFETY: the statement addresses only the buffer.
+                    unsafe { (event.0)(ff.as_ptr().cast(), comb.as_mut_ptr(), log, 0) };
+                    let valid = index < 4 && comb[1] == 0;
+                    for plane in 0..1 + four as usize {
+                        let from = base + index as usize * stride + plane * nb;
+                        for bit in 0..out * 8 {
+                            let is = |at: usize, bit: usize| comb[at + bit / 8] >> (bit % 8) & 1;
+                            let want = match (bit < width, valid) {
+                                (false, _) => 0,
+                                (_, true) => is(from, bit + 22),
+                                _ => plane as u8,
+                            };
+                            let got = is(dst + plane * out, bit);
+                            let at = (source, width, four, index, unknown, plane, bit);
+                            assert_eq!(got, want, "{at:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A comparison evaluated in a wide context is still one bit where it is an
+/// element of a concatenation.
+#[test]
+fn a_concatenation_takes_one_bit_of_a_comparison_in_a_wide_context() {
+    let binary = |x, op, y, width, wide| ProtoExpression::Binary {
+        x: Box::new(x),
+        op,
+        y: Box::new(y),
+        width,
+        expr_context: ctx(wide),
+    };
+    let one = |width| ProtoExpression::Value {
+        value: Value::new(1, width, false),
+        width,
+        expr_context: ctx(width),
+    };
+    let equal = binary(comb_var(0, 2), Op::Eq, one(2), 110, 110);
+    let masked = binary(equal, Op::BitAnd, one(1), 1, 1);
+    let concat = ProtoExpression::Concatenation {
+        elements: vec![
+            (Box::new(comb_var(8, 1)), 1, 1),
+            (Box::new(masked), 1, 1),
+            (Box::new(comb_var(8, 1)), 1, 1),
+        ],
+        width: 3,
+        expr_context: ctx(3),
+    };
+    let stmt = [store(VarOffset::Comb(16), 3, None, concat, None)];
+    let event = Event::build(&stmt, &no_marks(), false).unwrap();
+    for a in 0..4 {
+        for b in 0..2 {
+            let mut comb = [0; 24];
+            (comb[0], comb[8]) = (a, b);
+            let want = b << 2 | ((a == 1) as u8) << 1 | b;
+            assert_eq!(event.run(&[0; 8], &comb).comb[16], want, "{a} {b}");
+        }
+    }
+}
+
+fn no_marks() -> StoreMarks {
+    Arc::new(EventMarks {
+        comb: vec![],
+        ff: vec![],
+        gates: Default::default(),
+    })
+}
+
+/// The stack memory `stmts` compile to use.
+fn scratch(stmts: &[ProtoStatement]) -> u32 {
+    let steps = super::convert_event(stmts, false, true).unwrap();
+    let steps: Vec<Step> = steps.into_iter().map(|f| Step::Code(Box::new(f))).collect();
+    let words = event(&steps, None, false).unwrap();
+    words.slots.iter().map(|s| s.0).sum()
+}
+
+/// A function has a bounded frame, so wide values must not each take some.
+#[test]
+fn wide_values_do_not_add_up_on_the_stack() {
+    let xor = |i: usize| {
+        let expr = ProtoExpression::Binary {
+            x: Box::new(comb_var(0, 256)),
+            op: Op::BitXor,
+            y: Box::new(comb_var(32, 256)),
+            width: 256,
+            expr_context: ctx(256),
+        };
+        let dst = VarOffset::Comb(64 + 32 * i as isize);
+        store(dst, 256, None, expr, None)
+    };
+    let of = |n: usize| scratch(&(0..n).map(xor).collect::<Vec<_>>());
+    assert_eq!(of(4), of(256));
+    for (width, to, from) in [(1024, (70, 0), None), (73600, (1471, 736), Some((735, 0)))] {
+        let source = comb_var(native_bytes(width), width);
+        let stmt = store(VarOffset::Comb(0), width, Some(to), source, from);
+        assert_eq!(scratch(&[stmt]), 0, "{width}");
+    }
+    for source in [4096, 65536] {
+        let element = picked(source, 189, native_bytes(source));
+        let stmt = store(VarOffset::Comb(0), 189, None, element, None);
+        let used = scratch(&[stmt]);
+        assert!(used <= 64, "{used} bytes for a slice of {source} bits");
+    }
+}
+
+/// A field of a wide variable is written from another's, at any alignment,
+/// from the variable itself, or from less than fills it.
+#[test]
+fn a_wide_field_store_changes_the_field_alone() {
+    type Field = (usize, usize);
+    let cases: [(usize, Field, Option<Field>, usize, usize); 9] = [
+        (600, (306, 107), None, 128, 600),
+        (600, (319, 192), None, 128, 600),
+        (500, (499, 400), None, 128, 500),
+        (500, (199, 100), None, 128, 500),
+        (600, (399, 200), Some((149, 0)), 128, 600),
+        (600, (199, 60), Some((379, 240)), 128, 600),
+        (600, (399, 200), Some((199, 0)), 0, 600),
+        (600, (399, 200), None, 128, 160),
+        (600, (399, 200), Some((159, 40)), 128, 160),
+    ];
+    for case in cases {
+        let (width, (beg, end), rhs, src, src_width) = case;
+        let source = comb_var(src, src_width);
+        let stmt = [store(
+            VarOffset::Comb(0),
+            width,
+            Some((beg, end)),
+            source,
+            rhs,
+        )];
+        let mut comb: Vec<u8> = (0..128u64)
+            .flat_map(|i| (0x0123_4567_89ab_cdefu64.wrapping_mul(i + 1) ^ i << 40).to_le_bytes())
+            .collect();
+        for (at, w) in [(0, width), (src, src_width)] {
+            for bit in w..native_bytes(w) * 8 {
+                comb[at + bit / 8] &= !(1 << (bit % 8));
+            }
+        }
+        let bit = |from: usize, i: usize| comb[from + i / 8] >> (i % 8) & 1;
+        let (low, taken) = rhs.map_or((0, src_width), |(b, e)| (e, b - e + 1));
+        let mut want = comb.clone();
+        for i in end..=beg {
+            let o = i - end;
+            let new = o < taken && bit(src, low + o) == 1;
+            want[i / 8] = want[i / 8] & !(1 << (i % 8)) | (new as u8) << (i % 8);
+        }
+        let got = Event::build(&stmt, &no_marks(), false)
+            .unwrap()
+            .run(&[0; 8], &comb);
+        assert_eq!(got.comb, want, "{case:?}");
+    }
+}
+
+/// Shapes the random events do not make do what the interpreter does.
+#[test]
+fn shapes_beyond_the_random_ones_keep_their_meaning() {
+    type Parts = Vec<(Box<ProtoExpression>, usize, usize)>;
+    let concat = |elements: Parts, width| ProtoExpression::Concatenation {
+        elements,
+        width,
+        expr_context: ctx(width),
+    };
+    let part = |e: ProtoExpression, n: usize, w: usize| (Box::new(e), n, w);
+    let value = |x: u64, width: usize| ProtoExpression::Value {
+        value: Value::new(x, width, false),
+        width,
+        expr_context: ctx(width),
+    };
+    let binary = |x, op, y, width| ProtoExpression::Binary {
+        x: Box::new(x),
+        op,
+        y: Box::new(y),
+        width,
+        expr_context: ctx(width),
+    };
+    let put = |to: usize, w: usize, e: ProtoExpression| {
+        store(VarOffset::Comb(to as isize), w, None, e, None)
+    };
+    let bit = |off: usize, b: usize, w: usize| {
+        let mut e = comb_var(off, w);
+        if let ProtoExpression::Variable { select, width, .. } = &mut e {
+            (*select, *width) = (Some((b, b)), 1);
+        }
+        e
+    };
+
+    let none = concat(vec![part(comb_var(8, 1), 0, 1)], 0);
+    let no_bits = vec![
+        part(comb_var(0, 8), 1, 8),
+        part(none, 1, 0),
+        part(comb_var(16, 8), 1, 8),
+    ];
+    let sign = vec![part(comb_var(0, 1), 62, 1), part(comb_var(8, 66), 1, 66)];
+
+    // The element read may be the one written.
+    let own = ProtoExpression::DynamicVariable {
+        base_offset: VarOffset::Comb(64),
+        stride: 24,
+        element_native_bytes: 24,
+        index_expr: Box::new(comb_var(0, 2)),
+        num_elements: 4,
+        select: Some((63, 0)),
+        dynamic_select: None,
+        width: 64,
+        expr_context: ctx(64),
+    };
+    let own = vec![part(own, 1, 64), part(comb_var(8, 128), 1, 128)];
+
+    let either = || binary(comb_var(0, 192), Op::BitOr, comb_var(24, 192), 192);
+    let taken = |to: usize, w: usize, select, from| {
+        let to = VarOffset::Comb(to as isize);
+        store(to, w, select, either(), Some(from))
+    };
+
+    // Each row reads the bits the row before may have written.
+    let tag = |off: usize, k: usize| binary(comb_var(off, 8), Op::Eq, value(k as u64, 8), 1);
+    let rows = |first: usize| {
+        let row = |i: usize| {
+            let to = 8 + 2 * i;
+            let set = |b: usize, e| {
+                let dst = VarOffset::Comb(to as isize);
+                store(dst, 5, Some((b, b)), e, None)
+            };
+            let both = binary(bit(to, 1, 5), Op::LogicAnd, bit(2, 0, 8), 1);
+            [
+                set(1, tag(first, i & 3)),
+                set(3, tag(1, i & 3)),
+                put(to + 1, 1, both),
+            ]
+        };
+        (0..8).flat_map(row).collect::<Vec<_>>()
+    };
+
+    let mut decode = value(0, 1);
+    for i in 0..80 {
+        let mask = if i % 2 == 0 { 0x17f } else { 0x2ff };
+        let some = binary(comb_var(0, 10), Op::BitAnd, value(mask, 10), 10);
+        let hit = binary(some, Op::Eq, value((i * 13) & mask, 10), 1);
+        decode = binary(decode, Op::LogicOr, hit, 1);
+    }
+
+    let shapes = [
+        ("zero repeat", vec![put(64, 16, concat(no_bits, 16))]),
+        ("sign repeat", vec![put(64, 128, concat(sign, 128))]),
+        ("own element", vec![put(88, 192, concat(own, 192))]),
+        ("narrow part", vec![taken(64, 26, None, (150, 125))]),
+        ("wide part", vec![taken(64, 160, None, (170, 11))]),
+        (
+            "part of a part",
+            vec![taken(64, 64, Some((40, 9)), (95, 64))],
+        ),
+        ("rows", rows(0)),
+        ("rows over their tag", rows(22)),
+        ("masked decode", vec![put(64, 1, decode)]),
+    ];
+    let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+    for (name, stmts) in shapes {
+        let event = Event::build(&stmts, &no_marks(), false).expect(name);
+        for round in 0..200 {
+            let mut comb: Vec<u8> = (0..192).map(|_| r.below(256) as u8).collect();
+            match name {
+                // What a variable stores past its width is zero.
+                "sign repeat" => {
+                    comb[0] &= 1;
+                    comb[16] &= 3;
+                    comb[17..24].fill(0);
+                }
+                "own element" => comb[0] &= 3,
+                "zero repeat" => comb[8] &= 1,
+                "masked decode" => comb[1] &= 3,
+                "rows" | "rows over their tag" => {
+                    comb[0] &= 7;
+                    comb[1] &= 7;
+                    (8..24).step_by(2).for_each(|i| comb[i] &= 0x1f);
+                }
+                _ => {}
+            }
+            let want = interpret(&stmts, &[0; 8], &comb, false).1;
+            let got = event.run(&[0; 8], &comb).comb;
+            assert_eq!(got, want, "{name}, round {round}");
+        }
+    }
 }

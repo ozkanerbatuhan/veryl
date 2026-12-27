@@ -4,22 +4,24 @@
 //! that compile reads. What changes from run to run is not in it: the code
 //! names such addresses as symbols, filled in when it is put in its place.
 
-use crate::backend::aot_c::emit::{binary_identity, mark_used, veryl_environment};
+use crate::backend::cache_dir::{
+    binary_identity, cache_dir, mark_used, sweep_unused, veryl_environment,
+};
+use crate::backend::chunk::Fp128;
 use crate::backend::native::{Code, address_bytes, machine, wir::Symbol};
-use crate::backend::registry::Fp128;
 use crate::ir::ProtoStatement;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Key(u128);
 
 impl Key {
-    /// Another compile reading the same.
-    pub fn also(self, what: &str) -> Key {
+    /// The same compile, laid out by what a run counted.
+    pub fn laid_out(self) -> Key {
         let mut h = Fp128::new();
         self.0.hash(&mut h);
-        what.hash(&mut h);
+        "laid out".hash(&mut h);
         Key(h.finish_128())
     }
 
@@ -38,27 +40,30 @@ thread_local! {
 }
 
 fn dir() -> Option<PathBuf> {
+    let set = std::env::var("VERYL_NATIVE_CACHE").ok();
+    // The unit tests keep nothing unless told to.
     #[cfg(test)]
-    return TEST_DIR.with(|d| d.borrow().clone()).or_else(|| {
-        let all = std::env::var("VERYL_NATIVE_CACHE").as_deref() == Ok("1");
-        let dir = all.then(|| std::env::var_os("VERYL_AOT_CACHE_DIR"));
-        dir.flatten().map(PathBuf::from)
-    });
+    let shared = {
+        let own = TEST_DIR.with(|d| d.borrow().clone());
+        if own.is_some() {
+            return own;
+        }
+        set.as_deref() == Some("1")
+    };
     #[cfg(not(test))]
-    {
-        static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-        DIR.get_or_init(|| {
-            if std::env::var("VERYL_NATIVE_CACHE").as_deref() == Ok("0") {
-                return None;
-            }
-            use crate::backend::aot_c::emit::{aot_c_cache_dir, gc_unused_artifacts};
-            let dir = aot_c_cache_dir().ok()?;
-            std::fs::create_dir_all(&dir).ok()?;
-            gc_unused_artifacts(&dir);
-            Some(dir)
-        })
-        .clone()
-    }
+    let shared = set.as_deref() != Some("0");
+    shared.then(shared_dir).flatten()
+}
+
+fn shared_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = cache_dir()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        sweep_unused(&dir);
+        Some(dir)
+    })
+    .clone()
 }
 
 /// The key of the compile `what` of `stmts`, which also reads `rest`. `None`
@@ -66,7 +71,8 @@ fn dir() -> Option<PathBuf> {
 pub fn key(what: &str, stmts: &[ProtoStatement], rest: impl Hash) -> Option<Key> {
     dir()?;
     if !crate::backend::lir::enabled()
-        || crate::backend::cranelift::runtime::proto_contains_compiled_block(stmts)
+        || crate::ir::opt::regroup::made_up().is_some()
+        || crate::backend::jit::runtime::proto_contains_compiled_block(stmts)
     {
         return None;
     }
@@ -83,16 +89,22 @@ pub fn key(what: &str, stmts: &[ProtoStatement], rest: impl Hash) -> Option<Key>
 
 /// What an earlier run made, else what `make` does now.
 pub fn through(key: Option<Key>, make: impl FnOnce() -> Option<Code>) -> Option<Code> {
-    if let Some(found) = key.and_then(load)
-        && let [Some(code)] = &found[..]
-    {
-        return Some(code.clone());
+    if let Some(code) = key.and_then(load_one) {
+        return Some(code);
     }
     let code = make()?;
     if let Some(key) = key {
         save(key, &[Some(&code)]);
     }
     Some(code)
+}
+
+/// The function kept alone under `key`.
+pub fn load_one(key: Key) -> Option<Code> {
+    match <[_; 1]>::try_from(load(key)?) {
+        Ok([code]) => code,
+        Err(_) => None,
+    }
 }
 
 /// The functions kept under `key`, `None` for each that did not compile.
@@ -106,12 +118,38 @@ pub fn load(key: Key) -> Option<Vec<Option<Code>>> {
 }
 
 pub fn save(key: Key, codes: &[Option<&Code>]) {
+    debug_assert!(codes.iter().flatten().all(|c| c.counters.is_none()));
     if let Some(path) = key.path() {
         #[cfg(test)]
         USES.with(|u| u.set((u.get().0, u.get().1 + 1)));
         // Without the file the next run compiles again.
         let _ = veryl_path::atomic_write(path, &encode(codes));
     }
+}
+
+/// Numbers kept under `key` in place of code.
+pub fn save_words(key: Key, words: &[u32]) {
+    if let Some(path) = key.path() {
+        let mut out = vec![0; 16];
+        out.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        let sum = checksum(&out[16..]);
+        out[..16].copy_from_slice(&sum);
+        let _ = veryl_path::atomic_write(path, &out);
+    }
+}
+
+pub fn load_words(key: Key) -> Option<Vec<u32>> {
+    let path = key.path()?;
+    let file = std::fs::read(&path).ok()?;
+    let (sum, rest) = file.split_at_checked(16)?;
+    let (words, []) = rest.as_chunks::<4>() else {
+        return None;
+    };
+    if checksum(rest) != sum {
+        return None;
+    }
+    mark_used(&path);
+    Some(words.iter().map(|w| u32::from_le_bytes(*w)).collect())
 }
 
 /// The symbols that stand for one address each.
@@ -122,12 +160,12 @@ const PLAIN: [Symbol; 10] = [
     Symbol::Srem,
     Symbol::Pow,
     Symbol::WideMul,
-    Symbol::GateEnter,
-    Symbol::GateExit,
     Symbol::Print,
     Symbol::DirtySink,
+    Symbol::HierRun,
+    Symbol::HierRunBatch,
 ];
-const GATE: u32 = 100;
+const GIVEN: u32 = 100;
 const DATA: u32 = 101;
 /// The length of a function that did not compile.
 const NONE: u32 = u32::MAX;
@@ -152,7 +190,7 @@ fn encode(codes: &[Option<&Code>]) -> Vec<u8> {
         }
         for &(at, s) in &c.symbols {
             let (kind, n) = match s {
-                Symbol::Gate(n) => (GATE, n),
+                Symbol::Given(n) => (GIVEN, n),
                 Symbol::Data(n) => (DATA, n),
                 _ => (
                     PLAIN.iter().position(|&p| p == s).expect("listed") as u32,
@@ -194,7 +232,7 @@ fn decode(file: &[u8]) -> Option<Vec<Option<Code>>> {
         for _ in 0..n {
             let (at, kind, n) = (get()?, get()?, get()?);
             let s = match kind {
-                GATE => Symbol::Gate(n),
+                GIVEN => Symbol::Given(n),
                 DATA => Symbol::Data(n),
                 _ => *PLAIN.get(kind as usize)?,
             };
@@ -215,6 +253,7 @@ fn decode(file: &[u8]) -> Option<Vec<Option<Code>>> {
             bytes: bytes.to_vec(),
             symbols,
             data,
+            counters: None,
             text: None,
         }))
     });
@@ -228,11 +267,12 @@ mod tests {
     #[test]
     fn a_file_comes_back_whole_or_not_at_all() {
         let mut symbols: Vec<_> = PLAIN.iter().map(|&s| (3, s)).collect();
-        symbols.extend([(0, Symbol::Gate(7)), (16, Symbol::Data(9))]);
+        symbols.extend([(0, Symbol::Given(7)), (16, Symbol::Data(9))]);
         let a = Code {
             bytes: (0..40).collect(),
             symbols,
             data: 32,
+            counters: None,
             text: None,
         };
         let b = Code {

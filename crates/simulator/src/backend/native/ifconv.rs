@@ -2,12 +2,15 @@
 //! and store to fixed state locations: every arm runs, `select`s pick the
 //! values, and one store per location follows.
 
+use super::runs;
 use super::wir::{Bin, Block, Cfg, Cond, Def, Edge, Func, Inst, Op, Ty, Value};
 use crate::HashSet;
 
 const MAX_ARMS: usize = 8;
 const MAX_INSTS: usize = 48;
 const MAX_LOCS: usize = 4;
+/// What a mispredicted branch costs, in instructions.
+const MISPREDICT: f64 = 50.0;
 
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -37,8 +40,9 @@ struct Arm {
     args: Vec<Value>,
 }
 
-/// Converts what it can; returns the number of branches removed.
-pub fn run(func: &mut Func) -> usize {
+/// Converts what it can, leaving the branches that `runs` shows to be worth
+/// it; returns the number removed.
+pub fn run(func: &mut Func, runs: Option<&[u64]>) -> usize {
     let mut total = 0;
     for _ in 0..4 {
         let cfg = Cfg::new(func);
@@ -50,7 +54,7 @@ pub fn run(func: &mut Func) -> usize {
             if touched.contains(&h) {
                 continue;
             }
-            if let Some((join, arms)) = convert(func, &cfg, h, &touched) {
+            if let Some((join, arms)) = convert(func, &cfg, h, &touched, runs) {
                 touched.extend([h, join]);
                 touched.extend(&arms);
                 gone.extend(arms);
@@ -127,6 +131,26 @@ fn scan_arm(func: &Func, cfg: &Cfg, head: Block, x: Block) -> Option<(Arm, Block
     ))
 }
 
+/// Whether the branch ending `head` goes one way often enough that running
+/// every arm would cost more than guessing.
+fn predicted<'a>(runs: &[u64], head: Block, arms: impl Iterator<Item = &'a Arm>) -> bool {
+    let all = runs::of(runs, head) as f64;
+    if all == 0.0 {
+        return false;
+    }
+    let (mut wasted, mut most, mut seen) = (0.0, 0.0f64, 0.0);
+    for arm in arms {
+        let Some(b) = arm.block else { continue };
+        let part = (runs::of(runs, b) as f64 / all).min(1.0);
+        wasted += (1.0 - part) * (arm.body.len() + arm.stores.len() + arm.args.len()) as f64;
+        most = most.max(part);
+        seen += part;
+    }
+    // The rest went straight to the join.
+    let most = most.max(1.0 - seen);
+    wasted > 1.0 + MISPREDICT * (1.0 - most)
+}
+
 /// Converts the branch ending `head`; returns the join, and the arm blocks for
 /// the caller to take out.
 fn convert(
@@ -134,6 +158,7 @@ fn convert(
     cfg: &Cfg,
     head: Block,
     touched: &HashSet<Block>,
+    runs: Option<&[u64]>,
 ) -> Option<(Block, Vec<Block>)> {
     let term = *func.insts(head).last()?;
     // (target, equality indices selecting it; None = the fallback arm)
@@ -239,6 +264,10 @@ fn convert(
         if locs[..i].iter().any(|l| l.0.overlaps(&locs[i].0)) {
             return None;
         }
+    }
+
+    if runs.is_some_and(|n| predicted(n, head, arms.iter().map(|a| &a.0))) {
+        return None;
     }
 
     // Rewrite: hoist every arm, then select and store.

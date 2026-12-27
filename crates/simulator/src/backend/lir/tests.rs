@@ -429,6 +429,7 @@ fn nested_merges_emit_linear_code() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn run_native(f: &Func, ff: &mut [u8], comb: &mut [u8]) -> bool {
+    use crate::backend::native::runs::{Runs, made_up};
     use crate::backend::native::{Abi, generate, wir_tests};
     let (mut b, [pf, pc, ..]) = Words::new();
     emit(f, pf, pc, &mut b);
@@ -441,7 +442,13 @@ fn run_native(f: &Func, ff: &mut [u8], comb: &mut [u8]) -> bool {
         let args = [ff2.as_mut_ptr() as u64, comb2.as_mut_ptr() as u64, 0, 0];
         wir_tests::eval(&func, args);
     }
-    let Some(code) = generate(func.clone(), Abi::Outer) else {
+    // Every other program as if its branches were known.
+    let made_up = made_up(&func, ff.iter().map(|&x| x as u64).sum());
+    let runs = match ff.first() {
+        Some(x) if x % 2 == 0 => Runs::Known(&made_up),
+        _ => Runs::Unknown,
+    };
+    let Some(code) = generate(func.clone(), Abi::Outer, runs) else {
         return false;
     };
     let (at, _keep) = crate::backend::code_memory::place(&code, &[]).unwrap();

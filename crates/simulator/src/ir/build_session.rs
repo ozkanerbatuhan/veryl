@@ -1,8 +1,8 @@
 use super::comb_pipeline_cache::CombPipelineCache;
 use super::{Config, Context, Conv, Ir, ProtoModule};
-use crate::backend::BackendRegistry;
+use crate::backend::Compiler;
+use crate::backend::chunk::ChunkArtifactCache;
 use crate::backend::inst::DutReuseCache;
-use crate::backend::registry::ChunkArtifactCache;
 use crate::simulator_error::SimulatorError;
 use crate::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
@@ -133,11 +133,11 @@ impl<'ir> BuildSession<'ir> {
         config: &Config,
         dut_reuse: &Arc<DutReuseCache>,
     ) -> Result<(ProtoModule, Option<String>), SimulatorError> {
-        let mut backends = BackendRegistry::for_config(config);
-        backends.chunk_cache = Arc::clone(&self.chunk_cache);
+        let mut compiler = Compiler::for_config(config);
+        compiler.chunk_cache = Arc::clone(&self.chunk_cache);
         let mut context = Context {
             config: config.clone(),
-            backends,
+            compiler,
             dut_reuse: Arc::clone(dut_reuse),
             comb_cache: Arc::clone(&self.comb_cache),
             ..Default::default()

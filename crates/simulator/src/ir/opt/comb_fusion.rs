@@ -1,21 +1,16 @@
-//! Single-reader comb def inlining (`VERYL_COMB_FUSION`) — P1 of the
-//! DFG-contraction campaign (local/FUSION-DESIGN.md).
+//! Single-reader comb def inlining.
 //!
 //! A comb def read exactly once by later comb logic is folded into its
 //! reader's expression, and the def statement disappears; the freed storage
-//! becomes ghost bytes the relayout pass drops.  The statement-level
-//! equivalent of the sink→localize→gcc chain, minus the chunk boundary:
-//! statement-level inlining is backend-uniform (interp / Cranelift / AOT-C
-//! all see the contracted statements), so VALIDATE keeps working.
+//! becomes ghost bytes the relayout pass drops.  The interpreter and the
+//! native backend both see the contracted statements, so they stay comparable.
 //!
 //! The inlined expression is wrapped in `expr & ((1<<w)-1)`: storage is
 //! canonical (every store masks to the declared width), so the reader used
 //! to observe a masked value, and the wrapper preserves exactly that.  The
-//! mask costs nothing downstream — measured on the same designs, gcc folds
-//! or elides these consumer-side masks entirely (see the W2 post-mortem in
-//! the design doc).
+//! code generator elides the mask where the value is already within it.
 //!
-//! P1 stays conservative — a def is inlined only when ALL of:
+//! A def is inlined only when ALL of:
 //! - the def is a top-level bare `Assign` (no select / dynamic_select /
 //!   rhs_select), `0 < dst_width <= 64`, RHS width <= 64, and the RHS does
 //!   not read the def's own offset (a settle back-edge reads the PREVIOUS
@@ -41,7 +36,6 @@
 use crate::ir::big_array::BigArrayFold;
 use crate::ir::event::Event;
 use crate::ir::expression::{ExpressionContext, ProtoExpression};
-use crate::ir::opt::lane_vector;
 use crate::ir::statement::ProtoStatement;
 use crate::ir::variable::VarOffset;
 use crate::{HashMap, HashSet};
@@ -64,30 +58,6 @@ static FORCE_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// while the run still passes.  Must be called before analysis.
 pub fn force_disable() {
     FORCE_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Also inline a def of one static bit-field into the single reader of exactly
-/// that field.  Default-on; `VERYL_COMB_FUSION_SEL=0` leaves it out.
-pub fn sel_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_SEL").as_deref() != Ok("0"))
-}
-
-/// Least share of the comb statements the field-def inliner must retire for
-/// its list to be adopted: below it, a list that reorders differently from
-/// the baseline's retires too little to justify the change.
-const SEL_MIN_RETIRED: f64 = 0.20;
-
-/// Whether the field-def inliner's list is adopted over the baseline's, from
-/// the segment count of each one's cone reorder (`None`: not reordered).  More
-/// segments is taken as a more fragmented schedule, a static proxy for a
-/// costlier one.
-pub(crate) fn adopt_field_defs(
-    n_sel: Option<usize>,
-    n_base: Option<usize>,
-    retired_frac: f64,
-) -> bool {
-    n_sel.unwrap_or(usize::MAX) <= n_base.unwrap_or(usize::MAX) && retired_frac >= SEL_MIN_RETIRED
 }
 
 /// Every comb read in an expression and the bits it takes.  `Whole` is an
@@ -379,47 +349,6 @@ fn replace_sel_read_stmt(
     repl.is_none()
 }
 
-fn diag() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_DIAG").as_deref() == Ok("1"))
-}
-
-/// `VERYL_COMB_FUSION_LIMIT=N`: stop after N inlines (bisection debug aid).
-fn limit() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("VERYL_COMB_FUSION_LIMIT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(usize::MAX)
-    })
-}
-
-/// `VERYL_COMB_FUSION_CHEAP_KEEP`: bisect aid — duplicate into the readers
-/// but keep the def (no retire), separating "a hidden reader sees the
-/// retired storage" from "the duplicated read itself changes the value".
-/// `1` keeps every def, `last` keeps only the LIMIT_DUP-th (isolate one
-/// retire).
-fn cheap_keep(v: Option<&str>, is_last: bool) -> bool {
-    match v {
-        Some("1") => true,
-        Some("last") => is_last,
-        _ => false,
-    }
-}
-
-/// `VERYL_COMB_FUSION_LIMIT_DUP=N`: cap the duplication pass alone
-/// (bisection debug aid; defaults to the shared limit).
-fn limit_dup() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("VERYL_COMB_FUSION_LIMIT_DUP")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(limit)
-    })
-}
-
 /// A reader statement whose expressions we may rewrite.  `For` is excluded
 /// (the body re-evaluates per iteration), and everything opaque
 /// (CompiledBlock, system calls, TB methods, sequential blocks) is too.
@@ -707,47 +636,6 @@ fn canonical_wrap(expr: ProtoExpression, w: usize) -> ProtoExpression {
     }
 }
 
-/// `VERYL_COMB_FUSION_COALESCE=0` opts the field-store coalescing out while
-/// keeping the single-reader inlining (per-stage A/B lever).
-fn coalesce_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_COALESCE").as_deref() != Ok("0"))
-}
-
-/// Take a destination wider than a word one 64-bit word at a time
-/// (`VERYL_COMB_FUSION_WORD_COALESCE=0` opts out).  Fusing it whole makes one
-/// concat as wide as the variable, which forces the multi-word paths and
-/// measured sim_s +32%; per word the fused store is an ordinary word-sized
-/// value, and a word assembled bit by bit becomes a single store the lane
-/// merge can then collapse.
-fn word_coalesce_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_WORD_COALESCE").as_deref() != Ok("0"))
-}
-
-/// Cheap multi-reader duplication: ON by default (`VERYL_COMB_FUSION_CHEAP=0`
-/// opts out).  The long-run miscompile that had parked this stage was rooted
-/// in the compact (base+last) dependency gather hiding dynamic reads of an
-/// array's MIDDLE elements from the read census — fixed by switching the
-/// census and the position-independence gathers to the expanded form.
-/// Measured after the fix (alternating x3, full workloads): sim_s -4.7% and
-/// -3.7% on the two reference CPU cores.
-fn cheap_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if cfg!(test) {
-        // Re-read per call so unit tests can toggle the knob.
-        return std::env::var("VERYL_COMB_FUSION_CHEAP").as_deref() != Ok("0");
-    }
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_CHEAP").as_deref() != Ok("0"))
-}
-
-/// `VERYL_COMB_FUSION_CSE=0` opts the common-subexpression collapse out
-/// (per-stage A/B lever).
-fn cse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_COMB_FUSION_CSE").as_deref() != Ok("0"))
-}
-
 /// A multi-reader RHS worth recomputing at every use instead of storing and
 /// loading: constants, canonical full variable loads, and static selects
 /// (one load+shift+mask, at most what the retired load cost).  Everything
@@ -886,122 +774,6 @@ fn replace_all_reads_stmt(s: &mut ProtoStatement, off: isize, template: &ProtoEx
     nrep
 }
 
-/// Collapse identical non-trivial RHS shapes into a copy of the first def:
-/// `x = E; ... y = E;` → `y = x;` when every input of `E` and `x` itself are
-/// untouched over `(i, j]`.  The copy then feeds the cheap duplication /
-/// single-reader inlining downstream.  Identity is a double structural hash
-/// (`ProtoExpression` has `Hash` but no `Eq`; two independent seeds make a
-/// collision astronomically unlikely, and a false positive would only fuse
-/// two expressions that hash equal twice).
-fn collapse_common_rhs(stmts: &mut [ProtoStatement]) -> usize {
-    use std::hash::{Hash, Hasher};
-    let fold = BigArrayFold::from_statements(stmts.iter());
-    let mut write_idxs: HashMap<isize, Vec<usize>> = HashMap::default();
-    {
-        let mut ins: Vec<VarOffset> = vec![];
-        let mut outs: Vec<VarOffset> = vec![];
-        for (i, s) in stmts.iter().enumerate() {
-            ins.clear();
-            outs.clear();
-            s.gather_variable_offsets_expanded(&fold, &mut ins, &mut outs);
-            for off in outs.drain(..) {
-                if let VarOffset::Comb(o) = off {
-                    write_idxs.entry(o).or_default().push(i);
-                }
-            }
-        }
-    }
-    let any_write_in = |o: isize, lo: usize, hi_incl: usize| -> bool {
-        write_idxs.get(&o).is_some_and(|v| {
-            let p = v.partition_point(|&x| x <= lo);
-            v.get(p).is_some_and(|&x| x <= hi_incl)
-        })
-    };
-    // (h1, h2) -> (def idx, dst offset, width) of the first occurrence.
-    let mut seen: HashMap<(u64, u64), (usize, isize, usize)> = HashMap::default();
-    let mut collapsed = 0usize;
-    let mut ins: Vec<VarOffset> = vec![];
-    let mut outs: Vec<VarOffset> = vec![];
-    // Index loop: the body re-borrows stmts[j] mutably on a hit.
-    #[allow(clippy::needless_range_loop)]
-    for j in 0..stmts.len() {
-        let ProtoStatement::Assign(a) = &stmts[j] else {
-            continue;
-        };
-        let VarOffset::Comb(dst) = a.dst else {
-            continue;
-        };
-        // `write_idxs` is array-wide for a folded element, so the window check
-        // below could not tell a rewrite of THIS element from a neighbour's.
-        if fold.covers(a.dst) {
-            continue;
-        }
-        if a.select.is_some()
-            || a.dynamic_select.is_some()
-            || a.rhs_select.is_some()
-            || a.dst_width == 0
-            || a.dst_width > 64
-            || a.expr.width() > 64
-            || cheap_rhs(&a.expr)
-        {
-            continue;
-        }
-        let key = {
-            let mut h1 = std::collections::hash_map::DefaultHasher::new();
-            a.expr.hash(&mut h1);
-            let mut h2 = std::collections::hash_map::DefaultHasher::new();
-            0xa5a5_5a5a_u64.hash(&mut h2);
-            a.expr.hash(&mut h2);
-            (h1.finish(), h2.finish())
-        };
-        match seen.get(&key) {
-            Some(&(i, x, w)) if w == a.dst_width && x != dst => {
-                // Inputs of E (gathered from the LATER def — identical shape)
-                // and the first dst must be untouched over (i, j].
-                ins.clear();
-                outs.clear();
-                stmts[j].gather_variable_offsets_expanded(&fold, &mut ins, &mut outs);
-                // E reading x is a settle back-edge: statement i itself
-                // rewrites x between the two evaluations, and the window
-                // check below starts past i.
-                let stable = !ins.contains(&VarOffset::Comb(x))
-                    && !any_write_in(x, i, j)
-                    && ins.iter().all(|off| match off {
-                        VarOffset::Comb(io) => !any_write_in(*io, i, j),
-                        VarOffset::Ff(_) => true,
-                    });
-                if stable {
-                    let w = a.dst_width;
-                    let ProtoStatement::Assign(a) = &mut stmts[j] else {
-                        unreachable!()
-                    };
-                    a.expr = ProtoExpression::Variable {
-                        var_offset: VarOffset::Comb(x),
-                        select: None,
-                        dynamic_select: None,
-                        width: w,
-                        var_full_width: w,
-                        expr_context: ExpressionContext {
-                            width: w,
-                            signed: false,
-                        },
-                    };
-                    collapsed += 1;
-                } else {
-                    // Window broken: the later occurrence becomes the new
-                    // canonical def for subsequent duplicates.
-                    seen.insert(key, (j, dst, a.dst_width));
-                }
-            }
-            Some(_) => {}
-            None => {
-                seen.insert(key, (j, dst, a.dst_width));
-            }
-        }
-    }
-    collapsed
-}
-
 /// Coalesce disjoint static field stores that fully define a destination
 /// word into one whole-width concat assignment.
 ///
@@ -1035,9 +807,8 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
             // always masks it (it returns the expression bare at 64), which is
             // what stops a dirty RHS from leaking past the part's own width.
             let word_ok = a.dst_width <= 64
-                || (word_coalesce_enabled()
-                    && a.select
-                        .is_some_and(|(hi, lo)| hi.max(lo) - hi.min(lo) < 64));
+                || a.select
+                    .is_some_and(|(hi, lo)| hi.max(lo) - hi.min(lo) < 64);
             if a.select.is_some()
                 && a.dynamic_select.is_none()
                 && a.rhs_select.is_none()
@@ -1160,8 +931,7 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
 
         // A bit-select store CLIPS its RHS to the field, but the interpreter
         // inserts a concat element as-is — an unmasked dirty RHS would leak
-        // into neighbouring fields.  gcc folds the mask away on the AOT-C
-        // side.
+        // into neighbouring fields.
         //
         // Partial coverage fuses too: every uncovered bit range becomes a
         // static select read of the destination itself — the fused statement
@@ -1321,14 +1091,6 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
                 },
             ));
         }
-        if diag() {
-            eprintln!(
-                "[comb_fusion] coalesced group: off={o:#x} w={} fields={} stores={} span=[{first},{last}]",
-                g.w,
-                g.idxs.len(),
-                stores.len(),
-            );
-        }
         extra.insert(last, stores);
         for &(lo, _, i) in &ranges {
             if slices.iter().any(|&(shi, slo)| lo >= slo && lo <= shi) {
@@ -1360,14 +1122,10 @@ fn coalesce_field_stores(mut stmts: Vec<ProtoStatement>) -> (Vec<ProtoStatement>
 /// Returns the contracted statements plus the offsets whose defs were
 /// consumed: their storage is never written again, so anything comparing
 /// raw buffer contents (the dual-run checker) must skip them.
-/// `sel`: also run the field-def inliner.  The caller decides, because the two
-/// statement lists are judged against each other by the cone plans they lead
-/// to (see `adopt_field_defs`).
 pub fn inline_single_readers(
     mut stmts: Vec<ProtoStatement>,
     events: &HashMap<Event, Vec<ProtoStatement>>,
     externals_extra: &HashSet<VarOffset>,
-    sel: bool,
 ) -> (Vec<ProtoStatement>, Vec<isize>) {
     // Folds this pass's own view of the very large arrays; the event walk
     // below sees the same offsets the comb statements do.
@@ -1411,31 +1169,9 @@ pub fn inline_single_readers(
         }
     }
 
-    // Bit-lane structure recovery runs around the coalescing; see
-    // `lane_vector` for why that order.
     let mut fused_offsets: Vec<isize> = Vec::new();
-    let folded = if lane_vector::fold_enabled() {
-        lane_vector::transpose_fold(&mut stmts, &fold, &externals, &mut fused_offsets)
-    } else {
-        0
-    };
-    let coalesced = if coalesce_enabled() {
-        let (out, fused) = coalesce_field_stores(stmts);
-        stmts = out;
-        fused
-    } else {
-        0
-    };
-    let laned = if lane_vector::merge_enabled() {
-        lane_vector::lane_merge(&mut stmts)
-    } else {
-        0
-    };
-    let collapsed = if cse_enabled() {
-        collapse_common_rhs(&mut stmts)
-    } else {
-        0
-    };
+    let (out, _) = coalesce_field_stores(stmts);
+    stmts = out;
 
     // -- pass 1: reads / writes / opacity over the top-level statements.
     struct ReadInfo {
@@ -1482,13 +1218,6 @@ pub fn inline_single_readers(
 
     let n = stmts.len();
     let mut deleted = vec![false; n];
-    let mut inlined = 0usize;
-    let (mut veto_shape, mut veto_reader, mut veto_redef, mut veto_ext) = (0usize, 0, 0, 0);
-    // veto_shape sub-classification (diag only): why a comb Assign fell out
-    // of the single-reader candidate shape.
-    let (mut vs_sel_def, mut vs_wide, mut vs_multi, mut vs_no_fwd_reader, mut vs_partial_read) =
-        (0usize, 0, 0, 0, 0);
-    let (mut vs_rhs_sel, mut vs_sext, mut vs_dyn_mismatch) = (0usize, 0, 0);
     let mut e_ins: Vec<VarOffset> = vec![];
     let mut e_outs: Vec<VarOffset> = vec![];
 
@@ -1496,8 +1225,7 @@ pub fn inline_single_readers(
     //    the RHS (see `cheap_rhs`) and the def retires when externally
     //    invisible.  All readers must qualify (no partial application),
     //    each windowed like the single-reader path, READER ITSELF INCLUDED.
-    let mut duplicated = 0usize;
-    if cheap_enabled() {
+    {
         let window_has_write =
             |writes: &HashMap<isize, Vec<usize>>, o: isize, lo: usize, hi: usize| -> bool {
                 writes.get(&o).is_some_and(|v| {
@@ -1506,9 +1234,6 @@ pub fn inline_single_readers(
                 })
             };
         for i in 0..n {
-            if duplicated >= limit_dup() {
-                break;
-            }
             let Some((o, w)) = (match &stmts[i] {
                 ProtoStatement::Assign(a)
                     if a.select.is_none()
@@ -1555,7 +1280,6 @@ pub fn inline_single_readers(
                     })
             });
             if !all_ok {
-                veto_redef += 1;
                 continue;
             }
             // The full-load count must equal the gather-based read count:
@@ -1567,39 +1291,7 @@ pub fn inline_single_readers(
                 count_reads_stmt(&stmts[r], o, &mut tf, &mut to);
             }
             if to != 0 || tf == 0 || tf != reads[&o].count {
-                veto_shape += 1;
-                vs_dyn_mismatch += 1;
                 continue;
-            }
-            if diag() && duplicated + 1 == limit_dup() {
-                eprintln!(
-                    "[comb_fusion] LAST dup #{n}: off={o:#x} w={w} def stmt[{i}] = {:?}",
-                    stmts[i],
-                    n = duplicated + 1,
-                );
-                for &r in &readers {
-                    eprintln!("[comb_fusion] dup reader stmt[{r}] = {:?}", stmts[r]);
-                }
-                // The position-independence window in full: every writer of
-                // every template input, so a (i, r] intruder is visible.
-                for off in &e_ins {
-                    if let VarOffset::Comb(io) = off {
-                        eprintln!(
-                            "[comb_fusion] dup input off={io:#x} comb writers={:?} \
-                             readers={:?}",
-                            writes.get(io),
-                            reads.get(io).map(|ri| &ri.readers),
-                        );
-                    } else {
-                        eprintln!("[comb_fusion] dup input {off:?} (ff)");
-                    }
-                }
-                eprintln!(
-                    "[comb_fusion] dup dst off={o:#x} all writers={:?} externals={} opaque={}",
-                    writes.get(&o),
-                    externals.contains(&o),
-                    opaque_read.contains(&o),
-                );
             }
             let ProtoStatement::Assign(a) = &stmts[i] else {
                 unreachable!()
@@ -1617,17 +1309,10 @@ pub fn inline_single_readers(
                 total, tf,
                 "cheap duplication replaced a different read count"
             );
-            let keep = cheap_keep(
-                std::env::var("VERYL_COMB_FUSION_CHEAP_KEEP")
-                    .ok()
-                    .as_deref(),
-                duplicated + 1 == limit_dup(),
-            );
-            if !keep && !externals.contains(&o) && !opaque_read.contains(&o) {
+            if !externals.contains(&o) && !opaque_read.contains(&o) {
                 deleted[i] = true;
                 fused_offsets.push(o);
             }
-            duplicated += 1;
             // The template's reads now occur at every reader's position.
             let last = readers.last().copied().unwrap_or(0);
             for off in &e_ins {
@@ -1655,9 +1340,6 @@ pub fn inline_single_readers(
     //    with it when the reader is itself inlined later (its RHS is
     //    re-gathered fresh).
     for i in 0..n {
-        if inlined >= limit() {
-            break;
-        }
         // Candidate shape.
         let Some((o, w, r_idx)) = (match &stmts[i] {
             ProtoStatement::Assign(a)
@@ -1678,11 +1360,7 @@ pub fn inline_single_readers(
             {
                 match a.dst {
                     VarOffset::Comb(o) => {
-                        if externals.contains(&o) {
-                            veto_ext += 1;
-                            None
-                        } else if opaque_read.contains(&o) {
-                            veto_reader += 1;
+                        if externals.contains(&o) || opaque_read.contains(&o) {
                             None
                         } else {
                             match reads.get(&o) {
@@ -1698,53 +1376,15 @@ pub fn inline_single_readers(
             }
             _ => None,
         }) else {
-            if let ProtoStatement::Assign(a) = &stmts[i]
-                && !a.dst.is_ff()
-            {
-                // Already counted as ext/reader inside the candidate match —
-                // do not double-count them into the shape buckets.
-                let counted_elsewhere = matches!(a.dst, VarOffset::Comb(o)
-                    if a.select.is_none()
-                        && a.dynamic_select.is_none()
-                        && a.rhs_select.is_none()
-                        && a.dst_width > 0
-                        && a.dst_width <= 64
-                        && a.expr.width() > 0
-                        && a.expr.width() <= 64
-                        && !a.expr.is_signed_store_leaf()
-                        && (externals.contains(&o) || opaque_read.contains(&o)));
-                if !counted_elsewhere {
-                    veto_shape += 1;
-                    if a.select.is_some() || a.dynamic_select.is_some() {
-                        vs_sel_def += 1;
-                    } else if a.rhs_select.is_some() {
-                        vs_rhs_sel += 1;
-                    } else if a.dst_width > 64 || a.expr.width() > 64 {
-                        vs_wide += 1;
-                    } else if a.expr.is_signed_store_leaf() {
-                        vs_sext += 1;
-                    } else if let VarOffset::Comb(o) = a.dst {
-                        match reads.get(&o) {
-                            Some(ri) if ri.count > 1 => vs_multi += 1,
-                            _ => vs_no_fwd_reader += 1,
-                        }
-                    } else {
-                        vs_no_fwd_reader += 1;
-                    }
-                }
-            }
             continue;
         };
         if deleted[r_idx] || !rewritable_reader(&stmts[r_idx]) {
-            veto_reader += 1;
             continue;
         }
         // The single read must be a full-width scalar load.
         let (mut full, mut other) = (0usize, 0usize);
         count_reads_stmt(&stmts[r_idx], o, &mut full, &mut other);
         if full != 1 || other != 0 {
-            veto_shape += 1;
-            vs_partial_read += 1;
             continue;
         }
         // Position independence: nothing between def and reader — nor the
@@ -1780,18 +1420,9 @@ pub fn inline_single_readers(
             }
         }
         if self_read || redef || window_has_write(o, i, r_idx + 1) {
-            veto_redef += 1;
             continue;
         }
 
-        if diag() && inlined + 1 == limit() {
-            eprintln!(
-                "[comb_fusion] LAST inline #{n}: off={o:#x} w={w} def stmt[{i}] = {:?}",
-                stmts[i],
-                n = inlined + 1,
-            );
-            eprintln!("[comb_fusion] reader stmt[{r_idx}] = {:?}", stmts[r_idx],);
-        }
         // Commit: move the RHS into the reader, canonically masked.
         let ProtoStatement::Assign(a) = &mut stmts[i] else {
             unreachable!()
@@ -1814,7 +1445,6 @@ pub fn inline_single_readers(
         debug_assert!(done, "single-reader read not found at substitution time");
         deleted[i] = true;
         fused_offsets.push(o);
-        inlined += 1;
         // The moved expression's reads now occur at the reader's position;
         // keep `last_reader` fresh for later single-reader decisions.
         for off in &e_ins {
@@ -1831,8 +1461,7 @@ pub fn inline_single_readers(
     //    static bit-field (`y[i] = e`).  The scalar path requires
     //    `select.is_none()`, so a net assigned field by field stays
     //    materialised as a read-modify-write into its packed word.
-    let mut inlined_sel = 0usize;
-    if sel {
+    {
         // A read that is not a static range (a whole load, a runtime index, a
         // shape this census does not model) poisons the offset: it may consume
         // any field.  So does a read the expanded gather sees and the census
@@ -1890,9 +1519,6 @@ pub fn inline_single_readers(
         }
         let overlaps = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 && b.1 <= a.0;
         for i in 0..n {
-            if inlined + inlined_sel >= limit() {
-                break;
-            }
             if deleted[i] {
                 continue;
             }
@@ -1992,71 +1618,10 @@ pub fn inline_single_readers(
             deleted[i] = true;
             // The word's other fields keep their writers, so its storage is not
             // retired.
-            inlined_sel += 1;
         }
     }
 
-    if diag() {
-        eprintln!(
-            "[comb_fusion] stmts={} folded={} coalesced={} laned={} cse={} dup={} inlined={} veto: shape={} reader={} redef={} external={}",
-            n,
-            folded,
-            coalesced,
-            laned,
-            collapsed,
-            duplicated,
-            inlined,
-            veto_shape,
-            veto_reader,
-            veto_redef,
-            veto_ext,
-        );
-        eprintln!(
-            "[comb_fusion] shape breakdown: store_sel={vs_sel_def} rhs_sel={vs_rhs_sel} wide={vs_wide} sext={vs_sext} multi_reader={vs_multi} no_fwd_reader={vs_no_fwd_reader} partial_read={vs_partial_read} dyn_mismatch={vs_dyn_mismatch}",
-        );
-        // Field-store census: group size per destination (how many static
-        // select stores hit the same comb offset) and that offset's reader
-        // count — decides bare-RMW normalization vs group fusion.
-        {
-            use std::collections::HashMap as Map;
-            let mut groups: Map<isize, usize> = Map::new();
-            let mut narrow = 0usize;
-            let mut wide_sel = 0usize;
-            for s in stmts.iter() {
-                if let ProtoStatement::Assign(a) = s
-                    && a.select.is_some()
-                    && a.dynamic_select.is_none()
-                    && let VarOffset::Comb(o) = a.dst
-                {
-                    *groups.entry(o).or_default() += 1;
-                    if a.dst_width <= 64 {
-                        narrow += 1;
-                    } else {
-                        wide_sel += 1;
-                    }
-                }
-            }
-            let mut size_hist: Map<usize, usize> = Map::new();
-            let mut single_dst_single_reader = 0usize;
-            let mut single_dst_multi_reader = 0usize;
-            for (&o, &cnt) in &groups {
-                *size_hist.entry(cnt).or_default() += 1;
-                if cnt == 1 {
-                    match reads.get(&o).map(|ri| ri.count).unwrap_or(0) {
-                        0 | 1 => single_dst_single_reader += 1,
-                        _ => single_dst_multi_reader += 1,
-                    }
-                }
-            }
-            let mut hist: Vec<_> = size_hist.into_iter().collect();
-            hist.sort();
-            eprintln!(
-                "[comb_fusion] field-store census: dsts={} narrow={narrow} wide={wide_sel} group-size-hist={hist:?} singles: reader<=1 {single_dst_single_reader} multi {single_dst_multi_reader}",
-                groups.len(),
-            );
-        }
-    }
-    let mut out = if deleted.iter().any(|&d| d) {
+    let out = if deleted.iter().any(|&d| d) {
         let mut out = Vec::with_capacity(n);
         for (i, s) in stmts.into_iter().enumerate() {
             if !deleted[i] {
@@ -2067,15 +1632,6 @@ pub fn inline_single_readers(
     } else {
         stmts
     };
-    // Substitution builds lanes the pre-inline merge never saw: a one-hot
-    // select takes its transposed-reduction shape only once its row and
-    // product variables are inlined into the output bits.
-    if lane_vector::merge_enabled() {
-        let post_laned = lane_vector::lane_merge(&mut out);
-        if diag() {
-            eprintln!("[comb_fusion] post-inline laned={post_laned}");
-        }
-    }
     (out, fused_offsets)
 }
 
@@ -2127,7 +1683,7 @@ mod tests {
     }
 
     fn run(stmts: Vec<ProtoStatement>) -> Vec<ProtoStatement> {
-        inline_single_readers(stmts, &HashMap::default(), &HashSet::default(), true).0
+        inline_single_readers(stmts, &HashMap::default(), &HashSet::default()).0
     }
 
     fn reads_of(s: &ProtoStatement, off: isize) -> (usize, usize) {
@@ -2226,7 +1782,7 @@ mod tests {
         let stmts = vec![assign(0x0, 8, var(0x100, 8)), assign(0x8, 8, var(0x0, 8))];
         let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
         events.insert(Event::Initial, vec![assign(0x0, 8, var(0x200, 8))]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 2);
     }
 
@@ -2252,7 +1808,7 @@ mod tests {
         let stmts = vec![assign(0x0, 8, var(0x100, 8)), assign(0x8, 8, var(0x0, 8))];
         let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
         events.insert(Event::Initial, vec![assign(0x200, 8, var(0x0, 8))]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 2);
     }
 
@@ -2261,7 +1817,7 @@ mod tests {
         let stmts = vec![assign(0x0, 8, var(0x100, 8)), assign(0x8, 8, var(0x0, 8))];
         let mut protect: HashSet<VarOffset> = HashSet::default();
         protect.insert(VarOffset::Comb(0x0));
-        let out = inline_single_readers(stmts, &HashMap::default(), &protect, true).0;
+        let out = inline_single_readers(stmts, &HashMap::default(), &protect).0;
         assert_eq!(out.len(), 2);
     }
 
@@ -2804,7 +2360,7 @@ mod tests {
         ];
         let mut protect: HashSet<VarOffset> = HashSet::default();
         protect.insert(VarOffset::Comb(0x0));
-        let (out, _) = inline_single_readers(stmts, &HashMap::default(), &protect, true);
+        let (out, _) = inline_single_readers(stmts, &HashMap::default(), &protect);
         // The def survives (external), but both readers now read 0x100.
         assert_eq!(out.len(), 3);
         assert_eq!(reads_of(&out[1], 0x0), (0, 0));
@@ -2842,52 +2398,6 @@ mod tests {
                 .any(|s| matches!(s, ProtoStatement::Assign(a) if a.dst == VarOffset::Comb(0x0))),
             "expensive def must keep its store"
         );
-    }
-
-    #[test]
-    fn cse_vetoes_a_back_edge_first_def() {
-        // x = x + a (settle back-edge): statement i rewrites its own input,
-        // so the later identical RHS evaluates differently.
-        let stmts = vec![
-            assign(0x0, 8, binary(Op::Add, var(0x0, 8), var(0x100, 8), 8)),
-            assign(0x8, 8, binary(Op::Add, var(0x0, 8), var(0x100, 8), 8)),
-        ];
-        let mut s2 = stmts.clone();
-        assert_eq!(collapse_common_rhs(&mut s2), 0);
-    }
-
-    #[test]
-    fn cse_vetoes_when_the_first_dst_is_rewritten_between() {
-        // A third statement rewrites the first copy's dst inside the span.
-        let stmts = vec![
-            assign(0x0, 8, binary(Op::Add, var(0x100, 8), var(0x108, 8), 8)),
-            assign(0x0, 8, var(0x110, 8)), // rewrites 0x0
-            assign(0x8, 8, binary(Op::Add, var(0x100, 8), var(0x108, 8), 8)),
-        ];
-        let mut s2 = stmts.clone();
-        assert_eq!(collapse_common_rhs(&mut s2), 0);
-    }
-
-    #[test]
-    fn cse_runs_inside_the_pass() {
-        // End-to-end through run(): the collapsed copy then feeds P1/P2 and
-        // the pass output carries no duplicate Add.
-        let stmts = vec![
-            assign(0x0, 8, binary(Op::Add, var(0x100, 8), var(0x108, 8), 8)),
-            assign(0x8, 8, binary(Op::Add, var(0x100, 8), var(0x108, 8), 8)),
-            assign(0x10, 8, var(0x0, 8)),
-            assign(0x18, 8, var(0x8, 8)),
-        ];
-        let out = run(stmts);
-        let adds: usize = out
-            .iter()
-            .map(|s| {
-                let (mut f, mut o2) = (0, 0);
-                count_reads_stmt(s, 0x108, &mut f, &mut o2);
-                f + o2
-            })
-            .sum();
-        assert_eq!(adds, 1, "one evaluation of the shared RHS: {out:?}");
     }
 
     #[test]
@@ -2938,42 +2448,6 @@ mod tests {
         ];
         let out = run(stmts);
         assert_eq!(out.len(), 2, "both cheap defs retire: {out:?}");
-    }
-
-    #[test]
-    fn cse_collapses_identical_rhs_into_a_copy() {
-        // Two identical ands: the second becomes `= first_dst`, then the
-        // cheap duplication folds its reader through.
-        let e1 = binary(Op::BitAnd, var(0x100, 8), var(0x108, 8), 8);
-        let e2 = binary(Op::BitAnd, var(0x100, 8), var(0x108, 8), 8);
-        let stmts = vec![
-            assign(0x0, 8, e1),
-            assign(0x8, 8, e2),
-            assign(0x10, 8, binary(Op::BitOr, var(0x0, 8), var(0x8, 8), 8)),
-        ];
-        let mut s2 = stmts;
-        let collapsed = collapse_common_rhs(&mut s2);
-        assert_eq!(collapsed, 1);
-        let ProtoStatement::Assign(a) = &s2[1] else {
-            panic!()
-        };
-        assert!(
-            matches!(&a.expr, ProtoExpression::Variable { var_offset, .. } if *var_offset == VarOffset::Comb(0x0)),
-            "second def collapses to a copy of the first: {:?}",
-            a.expr
-        );
-    }
-
-    #[test]
-    fn cse_vetoes_when_an_input_changes_between() {
-        let e1 = binary(Op::BitAnd, var(0x100, 8), var(0x108, 8), 8);
-        let e2 = binary(Op::BitAnd, var(0x100, 8), var(0x108, 8), 8);
-        let mut stmts = vec![
-            assign(0x0, 8, e1),
-            assign(0x100, 8, var(0x110, 8)),
-            assign(0x8, 8, e2),
-        ];
-        assert_eq!(collapse_common_rhs(&mut stmts), 0);
     }
 
     #[test]
@@ -3073,10 +2547,6 @@ mod tests {
         }
     }
 
-    fn run_sel(stmts: Vec<ProtoStatement>, sel: bool) -> Vec<ProtoStatement> {
-        inline_single_readers(stmts, &HashMap::default(), &HashSet::default(), sel).0
-    }
-
     fn field_def() -> ProtoStatement {
         assign_sel(0x0, 8, 3, 0, var(0x100, 4))
     }
@@ -3091,49 +2561,35 @@ mod tests {
             vec![field_def(), field_reader()],
             &HashMap::default(),
             &HashSet::default(),
-            true,
         );
         assert_eq!(out.len(), 1);
         assert_eq!(reads_of(&out[0], 0x0), (0, 0));
         // The word's other fields keep their writers.
         assert!(retired.is_empty());
-        assert_eq!(run_sel(vec![field_def(), field_reader()], false).len(), 2);
     }
 
     #[test]
     fn keeps_a_field_def_another_read_overlaps() {
         let overlap = assign(0x10, 4, var_sel(0x0, 5, 2, 4, false));
-        assert_eq!(
-            run_sel(vec![field_def(), field_reader(), overlap], true).len(),
-            3
-        );
+        assert_eq!(run(vec![field_def(), field_reader(), overlap]).len(), 3);
         let whole = assign(0x10, 8, var(0x0, 8));
-        assert_eq!(
-            run_sel(vec![field_def(), field_reader(), whole], true).len(),
-            3
-        );
+        assert_eq!(run(vec![field_def(), field_reader(), whole]).len(), 3);
     }
 
     #[test]
     fn keeps_a_field_def_whose_field_is_rewritten_before_the_reader() {
         let same = assign_sel(0x0, 8, 2, 1, var(0x110, 2));
-        assert_eq!(
-            run_sel(vec![field_def(), same, field_reader()], true).len(),
-            3
-        );
+        assert_eq!(run(vec![field_def(), same, field_reader()]).len(), 3);
         let other = assign_sel(0x0, 8, 7, 4, var(0x110, 4));
-        assert_eq!(
-            run_sel(vec![field_def(), other, field_reader()], true).len(),
-            2
-        );
+        assert_eq!(run(vec![field_def(), other, field_reader()]).len(), 2);
     }
 
     #[test]
     fn keeps_a_field_def_read_signed_or_at_another_width() {
         let signed = assign(0x8, 4, var_sel(0x0, 3, 0, 4, true));
-        assert_eq!(run_sel(vec![field_def(), signed], true).len(), 2);
+        assert_eq!(run(vec![field_def(), signed]).len(), 2);
         let wide = assign(0x8, 8, var_sel(0x0, 3, 0, 8, false));
-        assert_eq!(run_sel(vec![field_def(), wide], true).len(), 2);
+        assert_eq!(run(vec![field_def(), wide]).len(), 2);
     }
 
     #[test]
@@ -3144,7 +2600,7 @@ mod tests {
             assign(0x200, 4, var_sel(0x8, 3, 0, 4, false)),
             assign(0x208, 8, dyn_read(0x0, 3)),
         ];
-        assert_eq!(run_sel(stmts, true).len(), 3);
+        assert_eq!(run(stmts).len(), 3);
     }
 
     #[test]
@@ -3161,78 +2617,7 @@ mod tests {
             }));
         }
         let hidden = assign(0x10, 1, arr);
-        assert_eq!(
-            run_sel(vec![field_def(), field_reader(), hidden], true).len(),
-            3
-        );
-    }
-
-    #[test]
-    fn field_defs_are_adopted_only_when_the_plan_does_not_grow() {
-        assert!(adopt_field_defs(Some(5), Some(5), 0.5));
-        assert!(adopt_field_defs(Some(4), Some(5), 0.5));
-        assert!(!adopt_field_defs(Some(6), Some(5), 0.5));
-        assert!(!adopt_field_defs(None, Some(5), 0.5));
-        assert!(adopt_field_defs(Some(5), None, 0.5));
-        assert!(!adopt_field_defs(Some(4), Some(5), SEL_MIN_RETIRED / 2.0));
-    }
-
-    #[test]
-    fn merges_the_lanes_inlining_assembles() {
-        // Eight one-bit products `p_j = a[j] & b[j]`, stored as `{p_7, .., p_0}`.
-        // Only once they are inlined does the store hold lanes to merge.
-        let mut stmts: Vec<ProtoStatement> = (0..8)
-            .map(|j| {
-                assign(
-                    0x10 + 8 * j as isize,
-                    1,
-                    binary(
-                        Op::BitAnd,
-                        var_sel(0x100, j, j, 1, false),
-                        var_sel(0x108, j, j, 1, false),
-                        1,
-                    ),
-                )
-            })
-            .collect();
-        stmts.push(assign(
-            0x200,
-            8,
-            ProtoExpression::Concatenation {
-                elements: (0..8)
-                    .rev()
-                    .map(|j| (Box::new(var(0x10 + 8 * j as isize, 1)), 1, 1))
-                    .collect(),
-                width: 8,
-                expr_context: ctx(8),
-            },
-        ));
-        let out = run(stmts);
-        assert_eq!(out.len(), 1, "{out:?}");
-        let ProtoStatement::Assign(a) = &out[0] else {
-            panic!()
-        };
-        let mut e = &a.expr;
-        while let ProtoExpression::Binary {
-            x,
-            op: Op::BitAnd,
-            y,
-            ..
-        } = e
-            && matches!(y.as_ref(), ProtoExpression::Value { .. })
-        {
-            e = x;
-        }
-        assert!(!matches!(e, ProtoExpression::Concatenation { .. }), "{e:?}");
-    }
-
-    #[test]
-    fn keep_knob_truth_table() {
-        assert!(cheap_keep(Some("1"), false));
-        assert!(cheap_keep(Some("last"), true));
-        assert!(!cheap_keep(Some("last"), false));
-        assert!(!cheap_keep(None, false));
-        assert!(!cheap_keep(Some("0"), true));
+        assert_eq!(run(vec![field_def(), field_reader(), hidden]).len(), 3);
     }
 
     #[test]
@@ -3247,7 +2632,7 @@ mod tests {
         ];
         let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
         events.insert(Event::Initial, vec![assign(0x200, 8, dyn_read(0x0, 3))]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 3, "the event-read def must not retire");
         assert!(
             out.iter()
@@ -3261,7 +2646,7 @@ mod tests {
         let stmts = vec![assign(0x8, 8, var(0x100, 8)), assign(0x20, 8, var(0x8, 8))];
         let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
         events.insert(Event::Initial, vec![assign(0x200, 8, dyn_read(0x0, 3))]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 2);
     }
 
@@ -3291,7 +2676,7 @@ mod tests {
         ];
         let mut events: HashMap<Event, Vec<ProtoStatement>> = HashMap::default();
         events.insert(Event::Initial, vec![ev_write]);
-        let out = inline_single_readers(stmts, &events, &HashSet::default(), true).0;
+        let out = inline_single_readers(stmts, &events, &HashSet::default()).0;
         assert_eq!(out.len(), 3, "the event-written def must not retire");
     }
 

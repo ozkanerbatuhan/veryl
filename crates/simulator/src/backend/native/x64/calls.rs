@@ -96,6 +96,7 @@ pub fn dispatcher(table: &[FuncPtr], t: &Target) -> Option<Vec<u8>> {
 pub fn caller(t: &Target) -> Vec<u8> {
     let mut a = Asm::default();
     enter(&mut a, t);
+    a.store_imm(W::B8, Mem::new(RSP, REST), 0);
     match t.args.get(4) {
         Some(&r) => a.call_r(r),
         None => {

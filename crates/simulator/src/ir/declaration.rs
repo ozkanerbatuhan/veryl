@@ -1,4 +1,4 @@
-use crate::backend::inst::{HierOutcome, ReuseOutcome, try_compile_inst_chunks};
+use crate::backend::inst::{HierOutcome, ReuseOutcome};
 use crate::ir::context::{Context, Conv, ScopeContext};
 use crate::ir::derived_clock::EdgeCandidate;
 use crate::ir::expression::{
@@ -1431,7 +1431,7 @@ fn hier_raw_fingerprint(
 ) -> u128 {
     use std::hash::{Hash, Hasher};
     let relative = |stmts: &mut dyn Iterator<Item = &ProtoStatement>| -> u128 {
-        let mut h = crate::backend::registry::Fp128::new();
+        let mut h = crate::backend::chunk::Fp128::new();
         for s in stmts {
             let mut s = s.clone();
             s.adjust_offsets(-ff_start, -comb_start);
@@ -1442,14 +1442,14 @@ fn hier_raw_fingerprint(
     let mut per_event: Vec<u128> = events
         .iter()
         .map(|(event, stmts)| {
-            let mut h = crate::backend::registry::Fp128::new();
+            let mut h = crate::backend::chunk::Fp128::new();
             event.hash(&mut h);
             h.write_u128(relative(&mut stmts.iter()));
             h.finish_128()
         })
         .collect();
     per_event.sort_unstable();
-    let mut h = crate::backend::registry::Fp128::new();
+    let mut h = crate::backend::chunk::Fp128::new();
     h.write_usize(context.ff_total_bytes - ff_start as usize);
     h.write_usize(context.comb_total_bytes - comb_start as usize);
     h.write_u128(relative(&mut comb.iter()));
@@ -3128,18 +3128,6 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
                 for (event, stmts) in nested_events {
                     all_event_statements.entry(event).or_default().extend(stmts);
                 }
-            } else if !has_reference_aliases && !hears_component_reset(&all_external_components) {
-                let mut comb = std::mem::take(&mut all_comb_statements).into_vec();
-                try_compile_inst_chunks(
-                    context,
-                    src,
-                    ff_start,
-                    comb_start,
-                    alias_enabled,
-                    &mut all_event_statements,
-                    &mut comb,
-                );
-                all_comb_statements = CombList::from(comb);
             }
 
             // Publish this component's whole internal subtree (statements +
@@ -3781,12 +3769,4 @@ impl Conv<&air::InstDeclaration> for ProtoDeclaration {
             hier_instances: all_hier_instances,
         })
     }
-}
-
-/// Whether a component hears a reset of this subtree. The top follows a
-/// reset copy through the comb statements, so they must stay uncompiled.
-fn hears_component_reset(components: &[ProtoExternalComponent]) -> bool {
-    components
-        .iter()
-        .any(|c| c.connects.iter().any(|connect| connect.is_reset))
 }

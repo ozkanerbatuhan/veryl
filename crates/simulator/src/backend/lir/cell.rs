@@ -3,10 +3,52 @@
 
 use super::Func;
 use super::build::Words;
-use crate::backend::cranelift::runtime::{
-    CellWatch, MARK_COMPARE_MAX_BYTES, load_pieces, watch_pieces,
-};
-use crate::backend::native::wir::{self, Bin, Cond, Edge, Value};
+use crate::backend::jit::runtime::{CellWatch, MARK_COMPARE_MAX_BYTES, load_pieces, watch_pieces};
+use crate::backend::native::wir::{self, Bin, Cond, Edge, Symbol, Value};
+
+/// What a cell calling one class of a template instance runs.
+pub struct ClassCall {
+    pub run: u32,
+    /// Later cells calling the same class, which run with this one when they
+    /// are dirty by then: `(cell, run)`.
+    pub batch: Vec<(u32, u32)>,
+}
+
+/// Runs the class. Bits of the cell's own dirty word `own` still to come are
+/// in `rest`, its caller having taken them.
+fn call_class(b: &mut Words, c: &ClassCall, dirty: Value, rest: Value, own: u32) {
+    if !c.batch.is_empty() {
+        let runs = b.slot(4 * (c.batch.len() as u32 + 1));
+        let runs = b.addr(runs);
+        let first = b.word(c.run as u64);
+        b.store(4, first, runs, 0);
+        let mut n = b.word(1);
+        let (one, two) = (b.word(1), b.word(2));
+        for &(cell, run) in &c.batch {
+            let run = b.word(run as u64);
+            let past = b.bin(Bin::Shl, n, two);
+            let at = b.bin(Bin::Add, runs, past);
+            b.store(4, run, at, 0);
+            let mut word = b.load(8, dirty, (cell / 64 * 8) as i32);
+            if cell / 64 == own {
+                word = b.bin(Bin::Or, word, rest);
+            }
+            let bit = b.word(cell as u64 % 64);
+            let bit = b.bin(Bin::Shr, word, bit);
+            let bit = b.bin(Bin::And, bit, one);
+            n = b.bin(Bin::Add, n, bit);
+        }
+        let several = b.cmp(Cond::Ne, n, one);
+        let (yes, next) = (b.block(), b.block());
+        b.br(several, yes, next);
+        b.enter(yes);
+        let f = b.symbol(Symbol::HierRunBatch);
+        b.call_at(f, &[n, runs], false);
+        b.jump(next, &[]);
+        b.enter(next);
+    }
+    b.call(Symbol::HierRun, &[], c.run, false);
+}
 
 /// Nonzero when some pair of words differs in the bits of its mask.
 pub(super) fn words_differ(b: &mut Words, words: &[(Value, Value, u64)]) -> Value {
@@ -56,12 +98,17 @@ pub enum Body {
     Merged(Box<Func>),
     /// Code like an event's.
     Code(Vec<Func>),
+    Class(ClassCall),
 }
 
 /// The cell running `body`, which returns the marks of its dirty word `own`.
 pub fn cell(body: &Body, w: &CellWatch, own: u32) -> wir::Func {
     let (mut words, args) = Words::new();
     let [ff, comb, _, dirty] = args;
+    let rest = match body {
+        Body::Class(c) if !c.batch.is_empty() => Some(words.fifth()),
+        _ => None,
+    };
     let b = &mut words;
     let shadow = w.shadow.filter(|_| !w.always);
     let watched: u32 = w.boundary.iter().map(|&(a, e)| e - a).sum();
@@ -69,14 +116,15 @@ pub fn cell(body: &Body, w: &CellWatch, own: u32) -> wir::Func {
     // The watched values before the body.
     let mut before: Vec<(u32, u32, Value, u64)> = Vec::new();
     if compare {
-        for (o, t, m) in watch_pieces(w.boundary) {
-            let v = b.load(t.bytes(), comb, o as i32);
-            before.push((o, t.bytes(), v, m));
+        for (o, n, m) in watch_pieces(w.boundary) {
+            let v = b.load(n, comb, o as i32);
+            before.push((o, n, v, m));
         }
     }
     match body {
         Body::Merged(f) => super::emit::emit(f, ff, comb, b),
         Body::Code(parts) => super::event::body(parts, args, b),
+        Body::Class(c) => call_class(b, c, dirty, rest.unwrap_or(dirty), own),
     }
     let mut mine = b.word(0);
     if let Some((readers, base)) = shadow {
@@ -90,11 +138,11 @@ pub fn cell(body: &Body, w: &CellWatch, own: u32) -> wir::Func {
             }
             let pieces: Vec<(i32, u32, Value, Value)> = load_pieces(from, to)
                 .into_iter()
-                .map(|(o, t)| {
+                .map(|(o, n)| {
                     let s = (here + o - from) as i32;
-                    let new = b.load(t.bytes(), comb, o as i32);
-                    let old = b.load(t.bytes(), dirty, s);
-                    (s, t.bytes(), new, old)
+                    let new = b.load(n, comb, o as i32);
+                    let old = b.load(n, dirty, s);
+                    (s, n, new, old)
                 })
                 .collect();
             let words: Vec<(Value, Value, u64)> =
@@ -121,6 +169,7 @@ pub fn cell(body: &Body, w: &CellWatch, own: u32) -> wir::Func {
             mine = mark(b, dirty, own, mine, w.consumers);
         }
     }
+    mine = mark(b, dirty, own, mine, w.on_run);
     words.finish(Some(mine))
 }
 
@@ -153,7 +202,7 @@ fn changed_only(
 mod tests {
     use super::super::{Loc, Op};
     use super::*;
-    use crate::backend::native::{Abi, generate, wir_tests};
+    use crate::backend::native::{Abi, generate, runs::Runs, wir_tests};
 
     /// Runs a cell on what `buf` holds and returns its marks.
     fn run(code: Option<&[u8]>, f: &wir::Func, comb: &mut [u8], dirty: &mut [u64]) -> u64 {
@@ -212,17 +261,19 @@ mod tests {
             };
             let consumers = marks(0);
             let readers: Vec<_> = boundary.iter().map(|_| marks(0)).collect();
+            let on_run = marks(0);
             let shadowed = below(2) == 0;
+            let own = below(WORDS as u32);
             let w = CellWatch {
                 boundary: &boundary,
                 consumers: &consumers,
                 always: below(8) == 0,
                 shadow: shadowed.then_some((&readers[..], 8 * WORDS as u32)),
-                own: None,
+                on_run: &on_run,
+                own,
             };
-            let own = below(WORDS as u32);
             let func = cell(&Body::Merged(Box::new(f)), &w, own);
-            let code = generate(func.clone(), Abi::Outer).expect("compiles");
+            let code = generate(func.clone(), Abi::Outer, Runs::Unknown).expect("compiles");
 
             let comb: Vec<u8> = (0..80).map(|_| below(2) as u8).collect();
             let mut dirty: Vec<u64> = (0..WORDS).map(|_| 1 << below(64)).collect();
@@ -272,6 +323,7 @@ mod tests {
                     note(&mut want, &consumers);
                 }
             }
+            note(&mut want, &on_run);
             for (got, how) in results.iter().zip(["words", "code"]) {
                 assert_eq!(&got.0, after, "{how}: comb\n{func}");
                 assert_eq!(got.1, want, "{how}: dirty words {boundary:?}\n{func}");

@@ -266,8 +266,8 @@ pub struct OptTest {
     #[arg(long)]
     pub wave: bool,
 
-    /// Native-simulator code-generation backend (default: cranelift)
-    #[arg(long, value_enum, default_value = "cranelift")]
+    /// Native-simulator code-generation backend (default: native)
+    #[arg(long, value_enum, default_value = "native")]
     pub backend: Backend,
 
     /// Check the compiled code of the native simulator against its
@@ -342,20 +342,15 @@ pub struct OptTest {
 }
 
 /// Native-simulator code-generation backend selected by `veryl test --backend`.
-/// Named by codegen mechanism rather than jit/aot (both `cranelift` and `cc`
-/// compile to native code at run time, so the meaningful axis is *which*
-/// compiler, not jit-vs-aot).
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 pub enum Backend {
     /// Walk the IR statement tree each cycle (no codegen).
     Interpret,
-    /// Machine code generated in-process, by Cranelift where the built-in
-    /// code generator does not cover the platform or the construct.
+    /// Machine code generated in-process, interpreting what the generator
+    /// does not cover.
     #[default]
-    Cranelift,
-    /// Emit C and compile via an external C compiler (comb + event + async),
-    /// falling back to Cranelift for uncovered stmts / when no `cc` is present.
-    Cc,
+    #[value(aliases = ["cranelift", "cc"])]
+    Native,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

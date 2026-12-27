@@ -105,18 +105,17 @@ pub struct WriteLogBuffer {
     /// Wide capacity (doubles on overflow via `grow_wide`).
     pub wide_capacity: u32,
     /// Grow-and-push slow path for a full narrow pool, reached as a
-    /// fn-pointer field (not a baked address) so disk-cached AOT-C objects
-    /// stay valid across processes/ASLR.
+    /// fn-pointer field (not a baked address) so code kept on disk
+    /// stays valid across processes/ASLR.
     pub grow_push_narrow: unsafe extern "C" fn(*mut WriteLogBuffer, u32, u64, u32),
     /// Grow-and-push slow path for a full wide pool.
     pub grow_push_wide: unsafe extern "C" fn(*mut WriteLogBuffer, u32, *const u8, u32),
     /// Bulk-reserve slow path: ensures room for the given numbers of
-    /// additional narrow/wide entries.  Called once from the AOT-C event
+    /// additional narrow/wide entries.  Called once from an event's
     /// prologue so the per-push code stays unchecked.
     pub reserve: unsafe extern "C" fn(*mut WriteLogBuffer, u32, u32),
     /// The dataflow dirty words that compiled event stores mark, or null
-    /// when the module settles without dataflow or the whole-settle entry is
-    /// running the settles.
+    /// when the module settles without dataflow.
     pub df_dirty: *mut u64,
     /// Owning storage — keeps `narrow_entries_ptr` valid.
     _narrow_owner: Box<[WriteLogEntry]>,
@@ -129,61 +128,41 @@ pub struct WriteLogBuffer {
 unsafe impl Send for WriteLogBuffer {}
 
 /// Layout offsets / sizes used by JIT-emitted inline write-log push code
-/// (Cranelift `emit_inline_write_log_*` and cc/AOT-C `emit_log_push`).
 /// Computed from the actual `#[repr(C)]` layout via `offset_of!` so a
 /// field reorder propagates to the codegen automatically, and so the
 /// constants stay correct on every target (pointer-sized fields differ
 /// between 64-bit native and wasm32).  `allow(dead_code)` because
 /// none of the codegen sites are reachable on wasm.
-#[allow(dead_code)]
 pub const WRITE_LOG_NARROW_OFFSET_ENTRIES_PTR: i32 =
     std::mem::offset_of!(WriteLogBuffer, narrow_entries_ptr) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_NARROW_OFFSET_COUNT: i32 =
     std::mem::offset_of!(WriteLogBuffer, narrow_count) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_NARROW_OFFSET_CAPACITY: i32 =
     std::mem::offset_of!(WriteLogBuffer, narrow_capacity) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_WIDE_OFFSET_ENTRIES_PTR: i32 =
     std::mem::offset_of!(WriteLogBuffer, wide_entries_ptr) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_WIDE_OFFSET_COUNT: i32 =
     std::mem::offset_of!(WriteLogBuffer, wide_count) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_WIDE_OFFSET_CAPACITY: i32 =
     std::mem::offset_of!(WriteLogBuffer, wide_capacity) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_OFFSET_GROW_PUSH_NARROW: i32 =
     std::mem::offset_of!(WriteLogBuffer, grow_push_narrow) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_OFFSET_GROW_PUSH_WIDE: i32 =
     std::mem::offset_of!(WriteLogBuffer, grow_push_wide) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_OFFSET_RESERVE: i32 = std::mem::offset_of!(WriteLogBuffer, reserve) as i32;
 pub const WRITE_LOG_OFFSET_DF_DIRTY: i32 = std::mem::offset_of!(WriteLogBuffer, df_dirty) as i32;
 
-#[allow(dead_code)]
 pub const WRITE_LOG_ENTRY_SIZE: i32 = std::mem::size_of::<WriteLogEntry>() as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_ENTRY_OFFSET_OFFSET: i32 = std::mem::offset_of!(WriteLogEntry, offset) as i32;
-#[allow(dead_code)]
-pub const WRITE_LOG_ENTRY_OFFSET_MASK_XZ: i32 = std::mem::offset_of!(WriteLogEntry, mask_xz) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_ENTRY_OFFSET_WIDTH_CLASS: i32 =
     std::mem::offset_of!(WriteLogEntry, width_class) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_ENTRY_OFFSET_PAYLOAD: i32 = std::mem::offset_of!(WriteLogEntry, payload) as i32;
 
-#[allow(dead_code)]
 pub const WRITE_LOG_WIDE_ENTRY_SIZE: i32 = std::mem::size_of::<WriteLogWideEntry>() as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_WIDE_ENTRY_OFFSET_OFFSET: i32 =
     std::mem::offset_of!(WriteLogWideEntry, offset) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_WIDE_ENTRY_OFFSET_NB: i32 =
     std::mem::offset_of!(WriteLogWideEntry, native_bytes) as i32;
-#[allow(dead_code)]
 pub const WRITE_LOG_WIDE_ENTRY_OFFSET_PAYLOAD: i32 =
     std::mem::offset_of!(WriteLogWideEntry, payload) as i32;
 /// Maximum payload bytes a single wide entry can hold.
@@ -221,7 +200,7 @@ impl WriteLogBuffer {
 
     /// Grow the narrow pool to at least `min_cap` (next power of two,
     /// floor 4096), preserving live entries.  The buffer header address
-    /// stays stable (Ir owns the buffer in a Box), so JIT/AOT-C inline
+    /// stays stable (Ir owns the buffer in a Box), so inline
     /// pushes pick up the new pointer/capacity on their next load.
     #[cold]
     fn grow_narrow_to(&mut self, min_cap: usize) {
@@ -627,7 +606,7 @@ pub(crate) unsafe fn event_write_log_push_wide_range(
     });
 }
 
-/// Slow path for the JIT/AOT-C inline narrow push: grow the pool and
+/// Slow path for the inline narrow push: grow the pool and
 /// append.  Reached via the `grow_push_narrow` header field when the
 /// pool is full.
 ///
@@ -643,7 +622,7 @@ pub(crate) unsafe extern "C" fn write_log_grow_push_narrow(
     buf.push_narrow(offset, payload, width_class as u16);
 }
 
-/// Slow path for the JIT/AOT-C inline wide push: grow the pool and append.
+/// Slow path for the inline wide push: grow the pool and append.
 ///
 /// Safety: `buf` must point to the live `WriteLogBuffer`; `payload` must be
 /// valid for reads of `native_bytes` (≤ 56) bytes.
@@ -660,7 +639,7 @@ pub(crate) unsafe extern "C" fn write_log_grow_push_wide(
 }
 
 /// Bulk-reserve entry point, reached via the `reserve` header field from
-/// the AOT-C event prologue: one call per eval guarantees room for every
+/// an event's prologue: one call per eval guarantees room for every
 /// (unchecked) inline push in the body.
 ///
 /// Safety: `buf` must point to the live `WriteLogBuffer` whose header was
@@ -678,6 +657,44 @@ pub(crate) unsafe extern "C" fn write_log_reserve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window must contain the field and stay inside the element: a
+    /// window running past `nb` would make the commit write a neighbouring
+    /// FF, and one narrower than the field would drop bits.
+    #[test]
+    fn log_window_covers_the_field_and_stays_inside_the_element() {
+        // A 2-bit field inside byte 0, then inside byte 1.
+        assert_eq!(log_window_for_span(0, 0, 16), Some((0, 1)));
+        assert_eq!(log_window_for_span(1, 1, 16), Some((1, 1)));
+        // Straddling a byte boundary widens to the enclosing aligned window.
+        assert_eq!(log_window_for_span(3, 4, 16), Some((0, 8)));
+        assert_eq!(log_window_for_span(2, 3, 16), Some((2, 2)));
+        assert_eq!(log_window_for_span(5, 6, 16), Some((4, 4)));
+        // A span wider than 8 bytes has no single window.
+        assert_eq!(log_window_for_span(0, 8, 16), None);
+        // Out of range spans are refused rather than clipped.
+        assert_eq!(log_window_for_span(0, 16, 16), None);
+        assert_eq!(log_window_for_span(4, 3, 16), None);
+    }
+
+    /// `nb` is not always a multiple of 8 on the narrow side, and a window
+    /// must never be chosen that the commit would run past.
+    #[test]
+    fn log_window_never_runs_past_a_short_element() {
+        for nb in 1..=16usize {
+            for lo in 0..nb {
+                for hi in lo..nb {
+                    if let Some((start, w)) = log_window_for_span(lo, hi, nb) {
+                        assert!(start <= lo, "nb={nb} [{lo},{hi}] window starts late");
+                        assert!(start + w > hi, "nb={nb} [{lo},{hi}] window ends early");
+                        assert!(start + w <= nb, "nb={nb} [{lo},{hi}] window past element");
+                        assert!(w.is_power_of_two() && w <= 8);
+                        assert_eq!(start % w, 0, "nb={nb} [{lo},{hi}] window unaligned");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn entry_layout_is_16_bytes() {

@@ -7,16 +7,17 @@ use super::cell::words_differ;
 use super::conv::{Conv, R};
 use super::emit::Em;
 use super::eval::nw;
+use super::shared::{Bits, From, Shared, SharedMarks, Word};
 use super::{At, Func, Item, Kind, Loc, Mem, Op, Print, Push, Region, V};
-use crate::backend::cranelift::runtime::{MARK_COMPARE_MAX_BYTES, load_pieces};
-use crate::backend::cranelift::statement::DIRTY_SINK_WORDS;
 use crate::backend::eq_chain::collect_eq_chain;
+use crate::backend::jit::runtime::dirty_sink_words;
+use crate::backend::jit::runtime::load_pieces;
 use crate::backend::native::wir::{self, Bin, Block, Cond, Slot, Symbol, Un, Value};
-use crate::ir::opt::dataflow::{MarkSpan, StoreMarks, ff_push_hits, store_hits};
+use crate::ir::opt::dataflow::{StoreMarks, ff_push_hits, store_hits};
 use crate::ir::variable::native_bytes;
 use crate::ir::write_log::*;
 use crate::ir::{
-    AOT_SYSFN_FINISH, ProtoExpression, ProtoForBound, ProtoForRange, ProtoForStatement,
+    PRINT_FINISH, ProtoExpression, ProtoForBound, ProtoForRange, ProtoForStatement,
     ProtoIfStatement, ProtoStatement, ProtoSystemFunctionCall, VarOffset,
 };
 use crate::{HashMap, HashSet};
@@ -230,7 +231,7 @@ impl Conv {
                 Ok(i + 1)
             }
             ProtoStatement::SystemFunctionCall(ProtoSystemFunctionCall::Finish) if self.whole => {
-                self.print("", &[], AOT_SYSFN_FINISH)?;
+                self.print("", &[], PRINT_FINISH)?;
                 Ok(i + 1)
             }
             _ => Err("statement"),
@@ -876,6 +877,9 @@ pub enum Step {
     Open(u32),
     Close,
     Code(Box<Func>),
+    /// Calls the shared body whose address is the first number for one of its
+    /// instances.
+    Call(u32, u32),
 }
 
 /// Where the emitted code finds the simulation's state.
@@ -885,15 +889,28 @@ struct Site {
     log: Value,
     /// Room for every push is made on entry.
     reserved: bool,
-    marks: Option<StoreMarks>,
+    marks: Marks,
     /// The dirty words, or where marks go unread when nothing settles.
     dirty: Option<Value>,
+    /// The dirty words, zero when nothing settles.
+    settles: Option<Value>,
     /// Holds the bytes of a wide push for the slow path.
     tray: Option<Slot>,
     /// How far from the registers the code names the log finds them.
     moved: Option<Value>,
+    /// Whether that may be back.
+    back: bool,
+    /// What finds each input of a shared body.
+    inputs: Vec<Value>,
     /// The last word it marks.
     top_mark: u32,
+}
+
+/// The readers a store marks.
+enum Marks {
+    None,
+    Whole(StoreMarks),
+    Shared(SharedMarks),
 }
 
 /// The entries `items` adds to the two logs at most, or `None` where a loop
@@ -960,40 +977,144 @@ fn reserve(b: &mut Words, log: Value, n: [u32; 2]) {
 pub fn event(steps: &[Step], marks: Option<StoreMarks>, movable: bool) -> Option<wir::Func> {
     let (mut words, [ff, comb, log, moved]) = Words::new();
     let b = &mut words;
-    let mut n = [0; 2];
-    let bounded = steps.iter().all(|s| match s {
-        Step::Code(f) => pushes(f, &f.body, false, &mut n).is_some(),
-        _ => true,
+    // A body called fills the log itself, so room made before is gone after.
+    let calls = steps.iter().any(|s| matches!(s, Step::Call(..)));
+    let code = steps.iter().filter_map(|s| match s {
+        Step::Code(f) => Some(&**f),
+        _ => None,
     });
-    if bounded && n != [0; 2] {
-        reserve(b, log, n);
-    }
-    let dirty = marks.is_some().then(|| {
-        let d = b.load(8, log, WRITE_LOG_OFFSET_DF_DIRTY);
-        let sink = b.symbol(Symbol::DirtySink);
-        b.select(d, d, sink)
-    });
+    let reserved = !calls && make_room(code, log, b);
+    let (settles, dirty) = marks.is_some().then(|| dirty_words(log, b)).unzip();
     let mut site = Site {
         ff,
         comb,
         log,
-        reserved: bounded,
-        marks,
+        reserved,
+        marks: marks.map_or(Marks::None, Marks::Whole),
         dirty,
+        settles,
         tray: None,
         moved: movable.then_some(moved),
+        back: true,
+        inputs: Vec::new(),
         top_mark: 0,
     };
     let mut open = Vec::new();
     for s in steps {
         match s {
-            Step::Code(f) => emit(f, &mut site, b),
-            &Step::Open(gate) => open.push(enter_gate(&site, gate, b)),
-            Step::Close => leave_gate(&site, open.pop().expect("an open gate"), b),
+            Step::Code(f) => {
+                if calls {
+                    site.reserved = make_room(std::iter::once(&**f), log, b);
+                }
+                emit(f, &mut site, b);
+            }
+            &Step::Call(body, instance) => {
+                let f = b.symbol(Symbol::Given(body));
+                let instance = b.word(instance as u64);
+                b.call_at(f, &[ff, comb, log, instance], false);
+            }
+            &Step::Open(gate) => open.push(enter_gate(&mut site, gate, b)),
+            Step::Close => {
+                let after = open.pop().expect("an open gate");
+                b.jump(after, &[]);
+                b.enter(after);
+            }
         }
     }
-    let fits = site.top_mark < DIRTY_SINK_WORDS as u32;
-    fits.then(|| words.finish(None))
+    site.marks_fit().then(|| words.finish(None))
+}
+
+/// Makes room for all that `parts` log, if they log so much at most.
+fn make_room<'a>(mut parts: impl Iterator<Item = &'a Func>, log: Value, b: &mut Words) -> bool {
+    let mut n = [0; 2];
+    let bounded = parts.all(|f| pushes(f, &f.body, false, &mut n).is_some());
+    if bounded && n != [0; 2] {
+        reserve(b, log, n);
+    }
+    bounded
+}
+
+fn dirty_words(log: Value, b: &mut Words) -> (Value, Value) {
+    let d = b.load(8, log, WRITE_LOG_OFFSET_DF_DIRTY);
+    let sink = b.symbol(Symbol::DirtySink);
+    (d, b.select(d, d, sink))
+}
+
+/// The function of a body the instances in `of` share, its fourth argument
+/// the number of one; `None` where some part of it does not move with them.
+pub fn shared_event(parts: &[Func], of: &Shared, marks: Option<StoreMarks>) -> Option<wir::Func> {
+    if !parts.iter().all(|f| of.reaches_all(f)) {
+        return None;
+    }
+    let (mut words, [ff, comb, log, instance]) = Words::new();
+    let b = &mut words;
+    let reserved = make_room(parts.iter(), log, b);
+    let mut table = of.table(instance, b);
+    let by = |f: &dyn Fn(&super::Instance) -> isize| -> Vec<u64> {
+        of.instances.iter().map(|x| f(x) as u64).collect()
+    };
+    let moved = table.value(by(&|x| x.ff), b);
+    let comb_moved = table.value(by(&|x| x.comb), b);
+    let inputs = (0..of.inputs.len())
+        .map(|k| {
+            let ahead = super::input_at(k).raw();
+            let at = table.value(by(&|x| x.inputs[k] - ahead), b);
+            let buffer = if of.inputs[k].1 { ff } else { comb };
+            b.bin(Bin::Add, buffer, at)
+        })
+        .collect();
+    let (settles, dirty) = marks.is_some().then(|| dirty_words(log, b)).unzip();
+    let marks = match (marks, dirty) {
+        (Some(m), Some(dirty)) => {
+            Marks::Shared(SharedMarks::new(m, of, table, &stored(parts), dirty, b))
+        }
+        _ => Marks::None,
+    };
+    let mut site = Site {
+        ff: b.bin(Bin::Add, ff, moved),
+        comb: b.bin(Bin::Add, comb, comb_moved),
+        log,
+        reserved,
+        marks,
+        dirty,
+        settles,
+        tray: None,
+        moved: Some(moved),
+        back: of.instances.iter().any(|x| x.ff < 0),
+        inputs,
+        top_mark: 0,
+    };
+    for f in parts {
+        emit(f, &mut site, b);
+    }
+    site.marks_fit().then(|| words.finish(None))
+}
+
+/// The storage `parts` write and log.
+fn stored(parts: &[Func]) -> Vec<Loc> {
+    let mut out = Vec::new();
+    for f in parts {
+        let lists = std::iter::once(&f.body).chain(f.regions.iter().flat_map(|r| &r.sides));
+        out.extend(lists.flatten().filter_map(|it| match *it {
+            Item::Write(l, _) | Item::Push(Push { to: l, .. }) => Some(l),
+            Item::WriteAt(at, _) | Item::PushAt(at, ..) => Some(at.all),
+            _ => None,
+        }));
+    }
+    out
+}
+
+impl Site {
+    /// Whether what stands in for the dirty words has all it marks; every
+    /// mark is also so many bytes past one register.
+    fn marks_fit(&self) -> bool {
+        let fits = matches!(self.marks, Marks::None)
+            || (self.top_mark as usize) < dirty_sink_words().min(1 << 28);
+        if !fits && super::diag() {
+            eprintln!("[lir] event decline mark in word {}", self.top_mark);
+        }
+        fits
+    }
 }
 
 /// Whether running `parts` never logs.
@@ -1011,10 +1132,13 @@ pub(super) fn body(parts: &[Func], [ff, comb, log, _]: [Value; 4], b: &mut Words
         comb,
         log,
         reserved: false,
-        marks: None,
+        marks: Marks::None,
         dirty: None,
+        settles: None,
         tray: None,
         moved: None,
+        back: false,
+        inputs: Vec::new(),
         top_mark: 0,
     };
     for f in parts {
@@ -1022,42 +1146,35 @@ pub(super) fn body(parts: &[Func], [ff, comb, log, _]: [Value; 4], b: &mut Words
     }
 }
 
-struct Gate {
-    at: u32,
-    code: Value,
-    /// Entries in the logs before.
-    logged: [Value; 2],
-    after: Block,
-}
-
-fn enter_gate(site: &Site, at: u32, b: &mut Words) -> Gate {
-    let logged = [WRITE_LOG_NARROW_OFFSET_COUNT, WRITE_LOG_WIDE_OFFSET_COUNT]
-        .map(|off| b.load(4, site.log, off));
-    let g = b.symbol(Symbol::Gate(at));
-    let f = b.symbol(Symbol::GateEnter);
-    let args = [g, site.ff, site.comb, site.log];
-    let code = b.call_at(f, &args, true).expect("returns a code");
-    let one = b.word(1);
-    let skip = b.cmp(Cond::Eq, code, one);
+/// Runs what follows if something marked the gate since it last ran, and
+/// gives the block after it.  A mark still to be turned counts: what a store
+/// ahead changed, the statements see at once.
+fn enter_gate(site: &mut Site, gate: u32, b: &mut Words) -> Block {
+    let Marks::Whole(marks) = &site.marks else {
+        unreachable!("gates come with marks")
+    };
+    let (dirty, settles) = (site.dirty.unwrap(), site.settles.unwrap());
+    let bits = marks.gates;
+    let new = bits.first + gate / 64;
+    let seen = new + bits.words;
+    site.top_mark = site.top_mark.max(seen);
+    let (new, seen) = (new as i32 * 8, seen as i32 * 8);
+    let set = b.load(8, dirty, seen);
+    let more = b.load(8, dirty, new);
+    let any = b.bin(Bin::Or, set, more);
+    let mask = b.word(1 << (gate % 64));
+    let any = b.bin(Bin::And, any, mask);
+    let zero = b.word(0);
+    let any = b.cmp(Cond::Ne, any, zero);
+    let blind = b.cmp(Cond::Eq, settles, zero);
+    let run = b.bin(Bin::Or, any, blind);
     let (body, after) = (b.block(), b.block());
-    b.br(skip, after, body);
+    b.br(run, body, after);
     b.enter(body);
-    Gate {
-        at,
-        code,
-        logged,
-        after,
-    }
-}
-
-fn leave_gate(site: &Site, g: Gate, b: &mut Words) {
-    let at = b.symbol(Symbol::Gate(g.at));
-    let f = b.symbol(Symbol::GateExit);
-    let [n, w] = g.logged;
-    let args = [at, site.ff, site.comb, site.log, n, w, g.code];
-    b.call_at(f, &args, false);
-    b.jump(g.after, &[]);
-    b.enter(g.after);
+    let others = b.word(!(1 << (gate % 64)));
+    let left = b.bin(Bin::And, set, others);
+    b.store(8, left, dirty, seen);
+    after
 }
 
 struct Ev<'a, 'c> {
@@ -1119,6 +1236,7 @@ fn emit(f: &Func, site: &mut Site, b: &mut Words) {
         }
     }
     let mut e = Em::new(f, site.ff, site.comb, b);
+    e.inputs.clone_from(&site.inputs);
     let lists = std::iter::once(&f.body).chain(f.regions.iter().flat_map(|r| &r.sides));
     for v in lists.flatten().flat_map(|it| f.needs(it)) {
         e.root(v);
@@ -1253,11 +1371,6 @@ impl Ev<'_, '_> {
             return;
         };
         let (a, b) = (a.max(l.off) - l.off, b.min(l.off + l.nb) - l.off);
-        if b - a > MARK_COMPARE_MAX_BYTES {
-            self.e.store(l, v);
-            self.mark(None, &words, |_| {});
-            return;
-        }
         let old: Vec<Value> = match held {
             Some(h) if !self.e.words[h as usize].is_empty() => self.e.words[h as usize].clone(),
             _ => {
@@ -1280,13 +1393,13 @@ impl Ev<'_, '_> {
         if whole {
             let changed = words_differ(self.e.b, &pairs);
             let base = self.e.base(l);
-            self.mark(Some(changed), &words, |b| {
+            self.mark(changed, &words, |b| {
                 super::emit::store_words(b, base, l, &new)
             });
         } else {
             self.e.store(l, v);
             let changed = words_differ(self.e.b, &pairs);
-            self.mark(Some(changed), &words, |_| {});
+            self.mark(changed, &words, |_| {});
         }
     }
 
@@ -1300,15 +1413,15 @@ impl Ev<'_, '_> {
                 Some(old) if !old.is_empty() => pairs.push((old[0], new[0], !0)),
                 _ => {
                     let base = self.e.base(l);
-                    for (o, ty) in load_pieces(0, nb) {
-                        let old = self.e.b.load(ty.bytes(), base, (l.off + o) as i32);
-                        let x = self.piece(&new, o, ty.bytes(), nb);
+                    for (o, n) in load_pieces(0, nb) {
+                        let old = self.e.b.load(n, base, (l.off + o) as i32);
+                        let x = self.piece(&new, o, n, nb);
                         pairs.push((old, x, !0));
                     }
                 }
             }
             let changed = words_differ(self.e.b, &pairs);
-            self.mark(Some(changed), &words, |_| {});
+            self.mark(changed, &words, |_| {});
         }
         if p.wide {
             return self.log(l.off, None, &new, nb, true);
@@ -1420,37 +1533,65 @@ impl Ev<'_, '_> {
     }
 
     /// The bytes of comb storage `l` whose change marks these words.
-    fn readers(&self, l: Loc) -> Option<MarkSpan> {
-        let m = self.site.marks.as_ref().filter(|_| !l.ff)?;
-        store_hits(m, l.off, l.off + l.nb)
+    fn readers(&mut self, l: Loc) -> Option<(u32, u32, Vec<Bits>)> {
+        match &mut self.site.marks {
+            _ if l.ff => None,
+            Marks::None => None,
+            Marks::Whole(m) => {
+                let (a, b, words) = store_hits(m, l.off, l.off + l.nb)?;
+                Some((a, b, words.into_iter().map(Bits::at).collect()))
+            }
+            Marks::Shared(m) => m.readers(l, self.e.b),
+        }
     }
 
     /// The words a change of the registers in `l` marks.
-    fn ff_readers(&self, l: Loc) -> Option<Vec<(u32, u64)>> {
-        let m = self.site.marks.as_ref()?;
-        ff_push_hits(m, l.off, l.off + l.nb).map(|(.., words)| words)
+    fn ff_readers(&mut self, l: Loc) -> Option<Vec<Bits>> {
+        match &mut self.site.marks {
+            Marks::None => None,
+            Marks::Whole(m) => {
+                let (.., words) = ff_push_hits(m, l.off, l.off + l.nb)?;
+                Some(words.into_iter().map(Bits::at).collect())
+            }
+            Marks::Shared(m) => m.readers(l, self.e.b).map(|(.., words)| words),
+        }
     }
 
     /// Sets the bits of `words` where `changed` is nonzero, and runs `store`
     /// at least then.
-    fn mark(
-        &mut self,
-        changed: Option<Value>,
-        words: &[(u32, u64)],
-        store: impl FnOnce(&mut Words),
-    ) {
+    fn mark(&mut self, changed: Value, words: &[Bits], store: impl FnOnce(&mut Words)) {
         let dirty = self.site.dirty.expect("marks have a place");
         let b = &mut *self.e.b;
         let (yes, next) = (b.block(), b.block());
-        match changed {
-            Some(c) => b.br(c, yes, next),
-            None => b.jump(yes, &[]),
-        }
+        b.br(changed, yes, next);
         b.enter(yes);
         store(b);
-        for &(w, m) in words {
-            self.site.top_mark = self.site.top_mark.max(w);
-            super::cell::set_bits(b, dirty, w, m);
+        for x in words {
+            self.site.top_mark = self.site.top_mark.max(x.top);
+            let mut value = |c| match &self.site.marks {
+                Marks::Shared(m) => m.table.load(c, b),
+                _ => unreachable!("only a shared body has a table"),
+            };
+            let mask = match x.mask {
+                Word::Same(m) => Err(m),
+                Word::Of(c) => Ok(value(c)),
+            };
+            let from = match x.from {
+                From::Start => dirty,
+                From::Column(c) => {
+                    let by = value(c);
+                    b.bin(Bin::Add, dirty, by)
+                }
+                From::Home => match &self.site.marks {
+                    Marks::Shared(m) => m.home_at,
+                    _ => unreachable!("only a shared body has a home"),
+                },
+            };
+            let off = x.word * 8;
+            let v = b.load(8, from, off);
+            let m = mask.unwrap_or_else(|m| b.word(m));
+            let v = b.bin(Bin::Or, v, m);
+            b.store(8, v, from, off);
         }
         b.jump(next, &[]);
         b.enter(next);
@@ -1527,7 +1668,7 @@ impl Ev<'_, '_> {
         let by = by.or(self.site.moved);
         match by {
             // The distance may be negative.
-            Some(by) if self.site.moved.is_some() => {
+            Some(by) if self.site.moved.is_some() && self.site.back => {
                 let off = self.e.b.word(off as u64);
                 let at = self.e.b.bin(Bin::Add, off, by);
                 let low = self.e.b.word(u32::MAX as u64);
@@ -1588,14 +1729,14 @@ impl Ev<'_, '_> {
             b.store(4, off, to, WRITE_LOG_WIDE_ENTRY_OFFSET_OFFSET);
             let n = b.word32(nb);
             b.store(1, n, to, WRITE_LOG_WIDE_ENTRY_OFFSET_NB);
-            for (o, t) in load_pieces(0, nb) {
+            for (o, n) in load_pieces(0, nb) {
                 let mut x = new[o as usize / 8];
                 if !o.is_multiple_of(8) {
                     let k = b.word(8 * (o as u64 % 8));
                     x = b.bin(Bin::Shr, x, k);
                 }
                 let at = WRITE_LOG_WIDE_ENTRY_OFFSET_PAYLOAD + o as i32;
-                b.store(t.bytes(), x, to, at);
+                b.store(n, x, to, at);
             }
         });
     }
@@ -1637,10 +1778,10 @@ impl Ev<'_, '_> {
             store(self.e.b);
             return;
         };
-        let changed = (at.nb <= MARK_COMPARE_MAX_BYTES).then(|| {
-            let pairs = self.against(base, l.off, &new, at.nb);
-            words_differ(self.e.b, &pairs)
-        });
+        // However wide: a gate marked by what it stores itself would never
+        // rest.
+        let pairs = self.against(base, l.off, &new, at.nb);
+        let changed = words_differ(self.e.b, &pairs);
         self.mark(changed, &words, store);
     }
 
@@ -1653,7 +1794,7 @@ impl Ev<'_, '_> {
             let base = self.e.b.bin(Bin::Add, base, by);
             let pairs = self.against(base, l.off, &new, at.nb);
             let changed = words_differ(self.e.b, &pairs);
-            self.mark(Some(changed), &words, |_| {});
+            self.mark(changed, &words, |_| {});
         }
         self.log(l.off, Some(by), &new, at.nb, wide);
     }
@@ -1719,7 +1860,8 @@ impl Ev<'_, '_> {
             // The last side's block follows the last test.
             for (k, &c) in conds.iter().enumerate() {
                 let c = self.e.get(c)[0];
-                let next = if k + 1 == conds.len() {
+                let last = k + 1 == conds.len();
+                let next = if last {
                     blocks[k + 1]
                 } else {
                     self.e.b.block()
@@ -1727,7 +1869,9 @@ impl Ev<'_, '_> {
                 self.e.b.br(c, blocks[k], next);
                 self.side(f, blocks[k], &r.sides[k], r);
                 self.e.b.jump(join, &[]);
-                self.e.b.enter(next);
+                if !last {
+                    self.e.b.enter(next);
+                }
             }
             self.side(f, blocks[conds.len()], &r.sides[conds.len()], r);
             self.e.b.jump(join, &[]);

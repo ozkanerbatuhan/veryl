@@ -1,11 +1,9 @@
-//! Prototype native code generator (local experiment, not for upstream).
+//! The native code generator.
 //!
 //! Takes the word IR and emits machine code, with a linear-scan register
 //! allocator. The passes here know the machine only by its `target`; what
-//! picks and encodes its instructions is in `x64` and `a64`. What the JIT
-//! lowering builds as Cranelift IR is read into the word IR first; a
-//! function using anything it has no form for is refused and the caller
-//! falls back to Cranelift. `VERYL_NATIVE_PROTO=0` disables it;
+//! picks and encodes its instructions is in `x64` and `a64`. A function
+//! using anything it has no form for is refused, and interpreted.
 //! `VERYL_NATIVE_PROTO_DIAG=1` reports every refusal on stderr.
 
 mod a64;
@@ -18,16 +16,15 @@ pub mod cell;
 ))]
 mod cell_tests;
 pub mod census;
-mod clif;
 mod counts;
 mod home;
 mod ids;
 mod ifconv;
 mod narrow;
 mod pack;
+pub mod runs;
 mod sched;
 mod target;
-mod wide128;
 pub mod wir;
 #[cfg(test)]
 pub mod wir_tests;
@@ -35,8 +32,8 @@ mod x64;
 
 use crate::{HashMap, HashSet};
 use alloc::Interval;
-use cranelift::codegen::ir::Function;
 use ids::{IdMap, IdSet};
+use runs::{Counters, Runs};
 use smallvec::{SmallVec, smallvec};
 use target::{Isa, R, Target, W, X, size};
 use wir::{Bin, Block, Cfg, Cond, Def, Edge, Func, Inst, Op, Slot, Symbol, Ty, Un, Value};
@@ -63,20 +60,10 @@ pub fn host() -> &'static Target {
     }
 }
 
-/// Whether this backend generates the machine code, which it does wherever it
-/// can: `VERYL_NATIVE_PROTO=0` leaves it to Cranelift.
+/// Whether there is code for this machine; without it all is interpreted.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VERYL_NATIVE_PROTO").as_deref() != Ok("0")
-            && (x64::supported() || a64::supported())
-    })
-}
-
-/// One write-log reserve on entry instead of a capacity check per push.
-pub fn log_reserve() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_NATIVE_RESERVE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| x64::supported() || a64::supported())
 }
 
 /// Dataflow cells keep their cell-local comb values in registers.
@@ -101,6 +88,8 @@ pub struct Code {
     pub symbols: Vec<(u32, Symbol)>,
     /// Where `bytes` holds what `Symbol::Data` counts from.
     pub data: u32,
+    /// Where it counts, when it does.
+    pub counters: Option<Counters>,
     /// What it was made from, for `VERYL_DIAG_CODE_DIR`.
     pub text: Option<String>,
 }
@@ -116,6 +105,7 @@ impl Code {
             bytes,
             symbols: symbols.into_iter().map(|(o, s)| (o as u32, s)).collect(),
             data: at,
+            counters: None,
             text: None,
         }
     }
@@ -159,55 +149,21 @@ pub enum Abi {
     Cell,
 }
 
-/// A function called through the platform's ABI.
-pub fn compile(func: &Function) -> Option<Code> {
-    compile_as(func, Abi::Outer, host())
-}
-
-/// A dataflow cell, called as `cell` describes.
-pub fn compile_cell(func: &Function) -> Option<Code> {
-    compile_as(func, Abi::Cell, host())
-}
-
-fn compile_as(func: &Function, abi: Abi, target: &'static Target) -> Option<Code> {
-    let refused = |why: &str| {
-        if diag() {
-            eprintln!("[native-proto] refused: {why}");
-        }
-    };
-    let split;
-    let mut func = func;
-    if wide128::enabled() && wide128::present(func) {
-        let mut f = func.clone();
-        if !wide128::run(&mut f) {
-            refused("i128 op");
-            return None;
-        }
-        split = f;
-        func = &split;
-    }
-    let divided;
-    if let Some(f) = clif::pow2_division(func) {
-        divided = f;
-        func = &divided;
-    }
-    match clif::read(func) {
-        Ok(f) => generate_for(f, abi, target),
-        Err(e) => {
-            refused(&e);
-            None
-        }
-    }
-}
-
 /// The machine code of a function in the word IR.
-pub fn generate(func: Func, abi: Abi) -> Option<Code> {
-    generate_for(func, abi, host())
+pub fn generate(func: Func, abi: Abi, runs: Runs) -> Option<Code> {
+    generate_for(func, abi, runs, host())
 }
 
-fn generate_for(mut func: Func, abi: Abi, target: &'static Target) -> Option<Code> {
-    if ifconv::enabled() {
-        let n = ifconv::run(&mut func);
+fn generate_for(mut func: Func, abi: Abi, runs: Runs, target: &'static Target) -> Option<Code> {
+    let known = match runs {
+        Runs::Known(n) => Some(n),
+        _ => None,
+    };
+    debug_assert!(func.places_blocks_once());
+    // A branch converted has no runs to count.
+    let counters = matches!(runs, Runs::Count).then(|| runs::count(&mut func));
+    if ifconv::enabled() && counters.is_none() {
+        let n = ifconv::run(&mut func, known);
         if n > 0 && diag() {
             eprintln!("[native-proto] ifconv {n}");
         }
@@ -221,12 +177,16 @@ fn generate_for(mut func: Func, abi: Abi, target: &'static Target) -> Option<Cod
     if target.isa == Isa::X64 && !x64::counts() {
         counts::run(&mut func);
     }
-    match Compiler::new(&func, abi, target).run() {
+    let compiler = Compiler {
+        runs: known,
+        ..Compiler::new(&func, abi, target)
+    };
+    match compiler.run() {
         Ok(code) => {
             if diag() {
                 eprintln!("[native-proto] ok {} bytes", code.bytes.len());
             }
-            Some(code)
+            Some(Code { counters, ..code })
         }
         Err(e) => {
             if diag() {
@@ -312,6 +272,8 @@ type LoadTable = HashMap<((u8, bool), Ty, Value, i32), (Value, i32)>;
 
 struct Compiler<'a> {
     f: &'a Func,
+    /// How often each block runs, where that is known.
+    runs: Option<&'a [u64]>,
     target: &'static Target,
     blocks: Vec<Block>,
     pos: IdMap<Inst, u32>,
@@ -390,6 +352,7 @@ impl<'a> Compiler<'a> {
     fn new(f: &'a Func, abi: Abi, target: &'static Target) -> Self {
         Self {
             f,
+            runs: None,
             target,
             blocks: f.blocks().to_vec(),
             pos: IdMap::default(),
@@ -550,9 +513,31 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether the taken side of the branch ending `b` is the one to put right
+    /// after it, for the fewer jumps: an arm put aside takes two each time it
+    /// runs, one in place takes one each time it does not.
+    fn taken_follows(&self, b: Block, taken: Block, other: Block) -> bool {
+        let Some(runs) = self.runs else {
+            return false;
+        };
+        let n = |b| runs::of(runs, b);
+        let returns_to = |arm: Block, to: Block| {
+            let last = self.live[&arm].last();
+            last.is_some_and(|&t| matches!(self.f.op(t), Op::Jump(e) if e.to == to))
+        };
+        if returns_to(taken, other) {
+            2 * n(taken) > n(b).saturating_sub(n(taken))
+        } else if returns_to(other, taken) {
+            2 * n(other) <= n(b).saturating_sub(n(other))
+        } else {
+            n(taken) > n(other)
+        }
+    }
+
     /// Orders blocks so that a successor falls through where possible: the
-    /// not-taken side of a brif, else any unplaced successor. What is left
-    /// aside follows in the order it was met, as it will run.
+    /// not-taken side of a brif unless the runs say otherwise, else any
+    /// unplaced successor. What is left aside follows in the order it was
+    /// met, as it will run.
     fn order_blocks(&self) -> Vec<Block> {
         let f = self.f;
         let entry = self.blocks[0];
@@ -565,7 +550,7 @@ impl<'a> Compiler<'a> {
                 return vec![];
             };
             let mut v: Vec<Block> = f.op(t).edges().iter().map(|e| e.to).collect();
-            if matches!(f.op(t), Op::Br(..)) {
+            if matches!(f.op(t), Op::Br(..)) && !self.taken_follows(b, v[0], v[1]) {
                 v.reverse();
             }
             v
@@ -1348,42 +1333,31 @@ impl<'a> Compiler<'a> {
 ))]
 mod tests {
     use super::*;
-    use cranelift::codegen::ir::{
-        AbiParam, Signature, UserFuncName, Value, condcodes::IntCC, types,
-    };
-    use cranelift::codegen::isa::CallConv;
-    use cranelift::prelude::{FunctionBuilder, FunctionBuilderContext, InstBuilder, MemFlagsData};
+    use crate::backend::lir::build::Words;
+
+    /// The value with its upper bits cut, in a register of that size.
+    fn cut(b: &mut Words, x: Value, ty: Ty) -> Value {
+        b.make(Op::Un(Un::Trunc, x), ty)
+    }
 
     /// `make(x) != 0 ? 7 : 9`, by a select or by a branch.
-    fn choose(branch: bool, make: &dyn Fn(&mut FunctionBuilder, Value) -> Value, x: u64) -> u64 {
-        let mut sig = Signature::new(CallConv::SystemV);
-        for _ in 0..4 {
-            sig.params.push(AbiParam::new(types::I64));
-        }
-        sig.returns.push(AbiParam::new(types::I64));
-        let mut func = Function::with_name_signature(UserFuncName::default(), sig);
-        let mut ctx = FunctionBuilderContext::new();
-        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
-        let entry = b.create_block();
-        b.append_block_params_for_function_params(entry);
-        b.switch_to_block(entry);
-        let v = b.block_params(entry)[0];
+    fn choose(branch: bool, make: &dyn Fn(&mut Words, Value) -> Value, x: u64) -> u64 {
+        let (mut b, [v, ..]) = Words::new();
         let c = make(&mut b, v);
-        let (t, e) = (b.ins().iconst(types::I64, 7), b.ins().iconst(types::I64, 9));
-        if branch {
-            let (yes, no) = (b.create_block(), b.create_block());
-            b.ins().brif(c, yes, &[], no, &[]);
-            b.switch_to_block(yes);
-            b.ins().return_(&[t]);
-            b.switch_to_block(no);
-            b.ins().return_(&[e]);
+        let (t, e) = (b.word(7), b.word(9));
+        let func = if branch {
+            let (yes, no) = (b.block(), b.block());
+            b.br(c, yes, no);
+            b.enter(yes);
+            b.ret(Some(t));
+            b.enter(no);
+            b.finish(Some(e))
         } else {
-            let r = b.ins().select(c, t, e);
-            b.ins().return_(&[r]);
-        }
-        b.seal_all_blocks();
-        let code = compile(&func).expect("the function must compile").bytes;
-        let buf = crate::backend::code_memory::alone(&code, |_, _| ()).unwrap();
+            let r = b.select(c, t, e);
+            b.finish(Some(r))
+        };
+        let code = generate(func, Abi::Outer, Runs::Unknown).expect("the function must compile");
+        let buf = crate::backend::code_memory::alone(&code.bytes, |_, _| ()).unwrap();
         // SAFETY: a complete function of this signature; it touches no memory
         // but what `x` points at, when `make` loads through it.
         unsafe {
@@ -1394,7 +1368,7 @@ mod tests {
 
     #[test]
     fn conditions_hold_wherever_they_are_made() {
-        type Make = Box<dyn Fn(&mut FunctionBuilder, Value) -> Value>;
+        type Make = Box<dyn Fn(&mut Words, Value) -> Value>;
         type Want = Box<dyn Fn(u64) -> bool>;
         let mut shapes: Vec<(String, Make, Want)> = Vec::new();
         for (k, m) in [
@@ -1410,14 +1384,14 @@ mod tests {
                 shapes.push((
                     format!("({k}, {m:#x}) flips {flips}"),
                     Box::new(move |b, x| {
-                        let s = b.ins().ushr_imm_u(x, k);
-                        let mut v = b.ins().band_imm_u(s, m as i64);
+                        let s = b.imm(Bin::Shr, x, k);
+                        let mut v = b.imm(Bin::And, s, m);
                         if flips & 1 != 0 {
-                            v = b.ins().icmp_imm_u(IntCC::Equal, v, 0);
+                            v = b.cmp_imm(Cond::Eq, v, 0);
                         }
                         if flips & 2 != 0 {
-                            v = b.ins().icmp_imm_u(IntCC::NotEqual, v, 0);
-                            v = b.ins().bxor_imm_u(v, 1);
+                            v = b.cmp_imm(Cond::Ne, v, 0);
+                            v = b.imm(Bin::Xor, v, 1);
                         }
                         v
                     }),
@@ -1428,22 +1402,22 @@ mod tests {
         shapes.push((
             "narrow signed".into(),
             Box::new(|b, x| {
-                let n = b.ins().ireduce(types::I8, x);
-                b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 3)
+                let n = cut(b, x, Ty::I8);
+                b.cmp_imm(Cond::Slt, n, 3)
             }),
             Box::new(|x| (x as u8 as i8) < 3),
         ));
         shapes.push((
             "narrow unsigned".into(),
             Box::new(|b, x| {
-                let n = b.ins().ireduce(types::I8, x);
-                b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, n, 2)
+                let n = cut(b, x, Ty::I8);
+                b.cmp_imm(Cond::Ugt, n, 2)
             }),
             Box::new(|x| x as u8 > 2),
         ));
         shapes.push((
             "unsigned".into(),
-            Box::new(|b, x| b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, x, 1000)),
+            Box::new(|b, x| b.cmp_imm(Cond::Ugt, x, 1000)),
             Box::new(|x| x > 1000),
         ));
         let xs = (0..64).flat_map(|k| [1u64 << k, !(1u64 << k)]).chain([
@@ -1470,14 +1444,15 @@ mod tests {
     fn signed_loads_extend_the_sign() {
         for (w, want) in [(1, -128i64), (2, -32640), (4, -2139062144)] {
             let mem = [0x8080_8080u32, 0];
-            let make = |b: &mut FunctionBuilder, p: Value| {
-                let f = MemFlagsData::trusted();
-                let x = match w {
-                    1 => b.ins().sload8(types::I64, f, p, 0),
-                    2 => b.ins().sload16(types::I64, f, p, 0),
-                    _ => b.ins().sload32(f, p, 0),
+            let make = |b: &mut Words, p: Value| {
+                let load = Op::Load {
+                    bytes: w,
+                    signed: true,
+                    base: p,
+                    off: 0,
                 };
-                b.ins().icmp_imm_s(IntCC::Equal, x, want)
+                let x = b.make(load, Ty::I64);
+                b.cmp_imm(Cond::Eq, x, want as u64)
             };
             assert_eq!(choose(true, &make, mem.as_ptr() as u64), 7, "{w} bytes");
         }
@@ -1487,24 +1462,21 @@ mod tests {
     /// values.
     #[test]
     fn sign_extensions_keep_their_source_width() {
-        let both = |b: &mut FunctionBuilder, byte: Value, half: Value| {
-            let (x, y) = (
-                b.ins().sextend(types::I64, byte),
-                b.ins().sextend(types::I64, half),
-            );
-            b.ins().icmp(IntCC::Equal, x, y)
+        let both = |b: &mut Words, byte: Value, half: Value| {
+            let (x, y) = (b.un(Un::Sext, byte), b.un(Un::Sext, half));
+            b.cmp(Cond::Eq, x, y)
         };
-        let konst = |b: &mut FunctionBuilder, _: Value| {
-            let byte = b.ins().iconst(types::I8, 0x80);
-            let half = b.ins().iconst(types::I16, 0x80);
+        let konst = |b: &mut Words, _: Value| {
+            let byte = b.make(Op::Const(0x80), Ty::I8);
+            let half = b.make(Op::Const(0x80), Ty::I16);
             both(b, byte, half)
         };
         assert_eq!(choose(true, &konst, 0), 9);
-        let narrow = |b: &mut FunctionBuilder, v: Value| {
-            let m = b.ins().iconst(types::I64, 0xff);
-            let v = b.ins().band(v, m);
-            let byte = b.ins().ireduce(types::I8, v);
-            let half = b.ins().ireduce(types::I16, v);
+        let narrow = |b: &mut Words, v: Value| {
+            let m = b.word(0xff);
+            let v = b.bin(Bin::And, v, m);
+            let byte = cut(b, v, Ty::I8);
+            let half = cut(b, v, Ty::I16);
             both(b, byte, half)
         };
         assert_eq!(choose(true, &narrow, 0x80), 9);
@@ -1515,15 +1487,7 @@ mod tests {
     /// would have, at every width, and never moves past a store.
     #[test]
     fn a_folded_load_reads_what_the_load_did() {
-        let load = |b: &mut FunctionBuilder, w: i32, p: Value, o: i32| {
-            let f = MemFlagsData::trusted();
-            match w {
-                1 => b.ins().uload8(types::I64, f, p, o),
-                2 => b.ins().uload16(types::I64, f, p, o),
-                4 => b.ins().uload32(f, p, o),
-                _ => b.ins().load(types::I64, f, p, o),
-            }
-        };
+        let load = |b: &mut Words, w: u32, p: Value, o: i32| b.load(w, p, o);
         let words = [
             0u64,
             1,
@@ -1535,18 +1499,12 @@ mod tests {
             1 << 40,
             u64::MAX,
         ];
-        let ccs = [
-            IntCC::Equal,
-            IntCC::NotEqual,
-            IntCC::UnsignedLessThan,
-            IntCC::UnsignedGreaterThanOrEqual,
-            IntCC::SignedLessThan,
-        ];
-        let holds = |cc: IntCC, a: u64, b: u64| match cc {
-            IntCC::Equal => a == b,
-            IntCC::NotEqual => a != b,
-            IntCC::UnsignedLessThan => a < b,
-            IntCC::UnsignedGreaterThanOrEqual => a >= b,
+        let ccs = [Cond::Eq, Cond::Ne, Cond::Ult, Cond::Uge, Cond::Slt];
+        let holds = |cc: Cond, a: u64, b: u64| match cc {
+            Cond::Eq => a == b,
+            Cond::Ne => a != b,
+            Cond::Ult => a < b,
+            Cond::Uge => a >= b,
             _ => (a as i64) < b as i64,
         };
         let pick = |c: bool| if c { 7 } else { 9 };
@@ -1560,70 +1518,70 @@ mod tests {
                     let at = format!("w{w} {x:x} {y:x}");
                     for branch in [false, true] {
                         for cc in ccs {
-                            let imm = |b: &mut FunctionBuilder, p: Value| {
+                            let imm = |b: &mut Words, p: Value| {
                                 let l = load(b, w, p, 0);
-                                let k = b.ins().iconst(types::I64, y as i64);
-                                b.ins().icmp(cc, l, k)
+                                let k = b.word(y);
+                                b.cmp(cc, l, k)
                             };
                             assert_eq!(choose(branch, &imm, p), pick(holds(cc, a, y)), "{at}");
-                            let two = |b: &mut FunctionBuilder, p: Value| {
+                            let two = |b: &mut Words, p: Value| {
                                 let l = load(b, w, p, 0);
                                 let m = load(b, w, p, 8);
-                                b.ins().icmp(cc, l, m)
+                                b.cmp(cc, l, m)
                             };
                             assert_eq!(choose(branch, &two, p), pick(holds(cc, a, c)), "{at}");
                         }
                         // Words of different widths, and one operand only
                         // that is a load.
                         for cc in ccs {
-                            let mixed = |b: &mut FunctionBuilder, p: Value| {
+                            let mixed = |b: &mut Words, p: Value| {
                                 let l = load(b, w, p, 0);
                                 let m = load(b, 8, p, 8);
-                                b.ins().icmp(cc, l, m)
+                                b.cmp(cc, l, m)
                             };
                             assert_eq!(choose(branch, &mixed, p), pick(holds(cc, a, y)), "{at}");
-                            let second = |b: &mut FunctionBuilder, p: Value| {
+                            let second = |b: &mut Words, p: Value| {
                                 let l = load(b, w, p, 0);
-                                let l = b.ins().bnot(l);
-                                let l = b.ins().bnot(l);
-                                let k = b.ins().iconst(types::I64, 2);
-                                let l = b.ins().ushr(l, k);
+                                let l = b.un(Un::Not, l);
+                                let l = b.un(Un::Not, l);
+                                let k = b.word(2);
+                                let l = b.bin(Bin::Shr, l, k);
                                 let m = load(b, w, p, 8);
-                                b.ins().icmp(cc, l, m)
+                                b.cmp(cc, l, m)
                             };
                             let want = pick(holds(cc, a >> 2, c));
                             assert_eq!(choose(branch, &second, p), want, "{at}");
                         }
-                        let kept = |b: &mut FunctionBuilder, p: Value| {
+                        let kept = |b: &mut Words, p: Value| {
                             let l = load(b, 8, p, 0);
-                            let k = b.ins().iconst(types::I64, low as i64);
-                            let v = b.ins().band(l, k);
-                            let five = b.ins().iconst(types::I64, 5);
-                            let s = b.ins().select(v, five, v);
-                            b.ins().icmp(IntCC::Equal, s, five)
+                            let k = b.word(low);
+                            let v = b.bin(Bin::And, l, k);
+                            let five = b.word(5);
+                            let s = b.select(v, five, v);
+                            b.cmp(Cond::Eq, s, five)
                         };
                         assert_eq!(choose(branch, &kept, p), pick(a != 0), "{at}");
-                        let bits = |b: &mut FunctionBuilder, p: Value| {
+                        let bits = |b: &mut Words, p: Value| {
                             let l = load(b, w, p, 0);
-                            let k = b.ins().iconst(types::I64, y as i64);
-                            b.ins().band(l, k)
+                            let k = b.word(y);
+                            b.bin(Bin::And, l, k)
                         };
                         assert_eq!(choose(branch, &bits, p), pick(a & y != 0), "{at}");
-                        let value = |b: &mut FunctionBuilder, p: Value| load(b, w, p, 0);
+                        let value = |b: &mut Words, p: Value| load(b, w, p, 0);
                         assert_eq!(choose(branch, &value, p), pick(a != 0), "{at}");
                     }
-                    type Make = fn(&mut FunctionBuilder, Value, Value) -> Value;
+                    type Make = fn(&mut Words, Value, Value) -> Value;
                     let ops: [(Make, u64, u64); 5] = [
-                        (|b, x, y| b.ins().bxor(x, y), a ^ c, x ^ y),
-                        (|b, x, y| b.ins().band(x, y), a & c, x & y),
-                        (|b, x, y| b.ins().bor(x, y), a | c, x | y),
+                        (|b, x, y| b.bin(Bin::Xor, x, y), a ^ c, x ^ y),
+                        (|b, x, y| b.bin(Bin::And, x, y), a & c, x & y),
+                        (|b, x, y| b.bin(Bin::Or, x, y), a | c, x | y),
                         (
-                            |b, x, y| b.ins().iadd(x, y),
+                            |b, x, y| b.bin(Bin::Add, x, y),
                             a.wrapping_add(c),
                             x.wrapping_add(y),
                         ),
                         (
-                            |b, x, y| b.ins().isub(x, y),
+                            |b, x, y| b.bin(Bin::Sub, x, y),
                             a.wrapping_sub(c),
                             x.wrapping_sub(y),
                         ),
@@ -1631,26 +1589,26 @@ mod tests {
                     for (op, want, full) in ops {
                         // The last use of the address: the result may take
                         // its register.
-                        let make = |b: &mut FunctionBuilder, p: Value| {
+                        let make = |b: &mut Words, p: Value| {
                             let l = load(b, w, p, 0);
                             let m = load(b, w, p, 8);
                             let r = op(b, l, m);
-                            let k = b.ins().iconst(types::I64, want as i64);
-                            b.ins().icmp(IntCC::Equal, r, k)
+                            let k = b.word(want);
+                            b.cmp(Cond::Eq, r, k)
                         };
                         assert_eq!(choose(true, &make, p), 7, "{at}");
                         // The other operand lives on, leaving the address's
                         // register the only free one.
-                        let kept = |b: &mut FunctionBuilder, p: Value| {
+                        let kept = |b: &mut Words, p: Value| {
                             let l = load(b, 8, p, 0);
                             let m = load(b, 8, p, 8);
                             let r = op(b, l, m);
-                            let s = b.ins().bxor(r, l);
-                            let k = b.ins().iconst(types::I64, (full ^ x) as i64);
-                            b.ins().icmp(IntCC::Equal, s, k)
+                            let s = b.bin(Bin::Xor, r, l);
+                            let k = b.word(full ^ x);
+                            b.cmp(Cond::Eq, s, k)
                         };
                         assert_eq!(choose(true, &kept, p), 7, "{at}");
-                        let flags = |b: &mut FunctionBuilder, p: Value| {
+                        let flags = |b: &mut Words, p: Value| {
                             let l = load(b, w, p, 0);
                             let m = load(b, w, p, 8);
                             op(b, l, m)
@@ -1660,12 +1618,12 @@ mod tests {
                 }
                 let mut mem = [x, 0];
                 let p = mem.as_mut_ptr() as u64;
-                let held = |b: &mut FunctionBuilder, p: Value| {
+                let held = |b: &mut Words, p: Value| {
                     let l = load(b, w, p, 0);
-                    let n = b.ins().bnot(l);
-                    b.ins().istore8(MemFlagsData::trusted(), n, p, 0);
-                    let k = b.ins().iconst(types::I64, (x & low) as i64);
-                    b.ins().icmp(IntCC::Equal, l, k)
+                    let n = b.un(Un::Not, l);
+                    b.store(1, n, p, 0);
+                    let k = b.word(x & low);
+                    b.cmp(Cond::Eq, l, k)
                 };
                 assert_eq!(choose(true, &held, p), 7, "w{w} {x:x} past a store");
                 assert_eq!(mem[0] as u8, !(x as u8));

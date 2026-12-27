@@ -93,6 +93,7 @@ pub fn dispatcher(table: &[FuncPtr], t: &Target) -> Option<Vec<u8>> {
 pub fn caller(t: &Target) -> Vec<u8> {
     let mut a = Asm::default();
     enter(&mut a, t);
+    a.store(W::B8, Mem::new(SP, REST), ZR);
     a.blr(t.args[4]);
     leave(&mut a, t);
     a.finish().expect("no labels")

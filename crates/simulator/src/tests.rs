@@ -18,23 +18,44 @@ use veryl_analyzer::{Analyzer, AnalyzerError, Context, symbol_table};
 use veryl_metadata::Metadata;
 use veryl_parser::Parser;
 
-/// Whether the comb runs as AOT-C code, i.e. the dataflow settle's `.so`.
-/// With dataflow off the comb has no AOT-C path, so this holds vacuously.
-pub(crate) fn comb_is_aot_native(ir: &Ir) -> bool {
-    !dataflow_on()
-        || ir
-            .dataflow
-            .as_ref()
-            .and_then(|d| d.root_set())
-            .is_some_and(|r| r.cell.get().is_some())
+/// Whether the native backend runs a dataflow settle of its own code here.
+pub(crate) fn native_on() -> bool {
+    !cfg!(target_family = "wasm") && dataflow_on() && crate::backend::lir::enabled()
 }
 
-/// Whether `ir` runs its clocked events and comb as code of their own, which
-/// `Ir::detailed_stats` does not count.
-pub(crate) fn runs_whole(ir: &Ir) -> bool {
-    ir.whole_events
+/// Whether every cell of the comb's dataflow settle is compiled.
+pub(crate) fn comb_is_native(ir: &Ir) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    return ir
+        .dataflow
+        .as_ref()
+        .and_then(|d| d.root_set())
+        .is_some_and(|r| r.jit.interp.is_empty() && r.jit.funcs.iter().all(Option::is_some));
+    #[cfg(target_family = "wasm")]
+    return ir.dataflow.is_some();
+}
+
+/// The clock events with statements left to the interpreter.
+pub(crate) fn interpreted_clock_events(ir: &Ir) -> Vec<&Event> {
+    ir.event_statements
         .iter()
-        .any(|(e, w)| !e.is_initial() && w.ready())
+        .filter(|(e, _)| matches!(e, Event::Clock(..)))
+        .filter(|(_, s)| {
+            !s.iter()
+                .all(|s| matches!(s, crate::ir::Statement::Event(_)))
+        })
+        .map(|(e, _)| e)
+        .collect()
+}
+
+/// The native backend with every settle and every event checked against the
+/// interpreter.
+pub(crate) fn native_validate_config() -> Config {
+    Config {
+        use_jit: true,
+        validate: true,
+        ..Default::default()
+    }
 }
 
 pub(crate) fn dataflow_on() -> bool {
@@ -65,32 +86,6 @@ impl Rng {
             items.swap(i, self.below(i + 1));
         }
     }
-}
-
-/// Whether the AOT-C comb can land on this host. A C compiler is not enough:
-/// where the shared object builds but does not load, the comb silently stays
-/// on Cranelift, so a test asserting native coverage must skip there.
-pub(crate) fn aot_c_loads() -> bool {
-    static LOADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LOADS.get_or_init(|| {
-        if !crate::backend::aot_c::cc_available() {
-            return false;
-        }
-        let code = r#"
-        module Top (a: input logic<8>, b: output logic<8>) {
-            assign b = a + 1;
-        }
-        "#;
-        let config = Config {
-            use_4state: false,
-            use_jit: true,
-            aot_c: true,
-            aot_c_async: false,
-            aot_c_min_stmts: 0,
-            ..Default::default()
-        };
-        comb_is_aot_native(&analyze(code, &config))
-    })
 }
 
 #[track_caller]

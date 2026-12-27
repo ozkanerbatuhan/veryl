@@ -50,8 +50,7 @@ fn check_ff_part_select_order(width: usize, array: bool) {
         }}
         "#
     );
-    for mut config in Config::all() {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all() {
         let mut sim = Simulator::new(analyze(&code, &config), None);
         let clock = sim.get_clock("clk").unwrap();
         let reset = sim.get_reset("rst").unwrap();
@@ -103,8 +102,7 @@ fn packed_ff_range_write_stays_within_selected_row() {
             assign out = q;
         }
     "#;
-    for mut config in Config::all() {
-        config.aot_c_min_stmts = 0;
+    for config in Config::all() {
         let mut sim = Simulator::new(analyze(code, &config), None);
         let clock = sim.get_clock("clk").unwrap();
         let reset = sim.get_reset("rst").unwrap();
@@ -213,7 +211,7 @@ fn dynamic_array_write_rejects_unknown_index() {
                     ..Default::default()
                 };
                 let ir = analyze(&code, &config);
-                if use_jit && !crate::tests::runs_whole(&ir) {
+                if use_jit {
                     let (_, _, compiled, interpreted) = ir.detailed_stats();
                     assert!(compiled > 0);
                     assert_eq!(interpreted, 0);
@@ -312,13 +310,10 @@ fn packed_select_write_rejects_unknown_index() {
                 ..Default::default()
             };
             let ir = analyze(&code, &config);
-            if use_jit && !crate::tests::runs_whole(&ir) {
+            if use_jit {
                 let (_, _, compiled, interpreted) = ir.detailed_stats();
-                if (!array && width <= 128) || (array && width <= 64) {
-                    assert!(compiled > 0 && interpreted == 0);
-                } else {
-                    assert!(interpreted > 0);
-                }
+                assert!(compiled > 0);
+                assert_eq!(interpreted, 0);
             }
             let mut sim = Simulator::new(ir, None);
             let clock = sim.get_clock("clk").unwrap();

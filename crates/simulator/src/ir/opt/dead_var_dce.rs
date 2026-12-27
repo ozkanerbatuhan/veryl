@@ -403,12 +403,9 @@ fn walk_stmt_liveness(stmt: &ProtoStatement, c: &mut Census) {
     }
 }
 
-/// Collect the dead-droppable set: comb VarOffsets that have zero
-/// reads anywhere in `slices` and whose only writes are local
-/// full-width `Assign`s.  No-op (empty set) when the env knob is off.
 /// Hash of the DCE-relevant liveness of `slices`: the per-comb-offset read /
 /// full-write / partial-write flags plus the runtime-indexed array ranges —
-/// exactly the inputs `collect_dead_offsets` reads. Used to key the comb
+/// exactly the inputs `collect_dead_closure` reads. Used to key the comb
 /// pipeline cache on the event statements' contribution to dead-var DCE without
 /// pinning to their full content (per-test constants, `$readmemh` paths, and
 /// `$display` strings vary between tests but don't change which offsets are
@@ -448,7 +445,10 @@ pub fn census_digest(slices: &[&[ProtoStatement]]) -> u64 {
     h.finish()
 }
 
-pub fn collect_dead_offsets(slices: &[&[ProtoStatement]]) -> HashSet<VarOffset> {
+/// The comb offsets with no read anywhere in `slices` whose only writes are
+/// full-width `Assign`s.
+#[cfg(test)]
+fn collect_dead_offsets(slices: &[&[ProtoStatement]]) -> HashSet<VarOffset> {
     if !enabled() {
         return HashSet::default();
     }
@@ -578,7 +578,7 @@ pub fn collect_dead_closure(
     dead
 }
 
-/// The comb half of the AOT-C localize blocklist (`VERYL_AOT_C_LOCALIZE`):
+/// The comb half of `LocalizeInfo`:
 /// runtime-indexed array ranges `(base, num, stride)` the comb list carries.
 /// A pure function of the pipeline's statements, so a shared pipeline
 /// computes it once.

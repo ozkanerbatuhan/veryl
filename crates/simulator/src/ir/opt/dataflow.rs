@@ -24,6 +24,11 @@
 //! order topological.
 
 use super::owners::{OwnerInputs, has_side_effects};
+#[cfg(not(target_family = "wasm"))]
+use crate::backend::native::{
+    Code,
+    runs::{Counters, Runs},
+};
 use crate::ir::big_array::BigArrayFold;
 use crate::ir::expression::ProtoExpression;
 use crate::ir::statement::ProtoStatement;
@@ -67,12 +72,8 @@ pub(crate) fn decline_reason(
     config: &crate::ir::Config,
     required_comb_passes: usize,
 ) -> Option<String> {
-    if !config.aot_c && !config.use_jit {
+    if !config.use_jit {
         Some("no compiled backend".into())
-    } else if config.aot_c && !crate::component::loader::native_loading_supported() {
-        Some("native loading unsupported".into())
-    } else if config.use_4state && !cells_take_4state(config) {
-        Some("4-state".into())
     } else if required_comb_passes > 1 {
         Some(format!("{required_comb_passes} comb passes required"))
     } else {
@@ -80,23 +81,27 @@ pub(crate) fn decline_reason(
     }
 }
 
-/// Whether the compiled cells carry x and z bits.
-pub(crate) fn cells_take_4state(_config: &crate::ir::Config) -> bool {
-    #[cfg(not(target_family = "wasm"))]
-    return !_config.aot_c && crate::backend::lir::events_enabled();
-    #[cfg(target_family = "wasm")]
-    false
-}
-
 /// Statements a cell may hold before it stops absorbing co-active nodes.
 const CELL_CAP_STMTS: u32 = 64;
 
-/// What a cell call costs beyond its statements, in statements: the dirty-bit
-/// scan, the call and the boundary compare.
+/// What a cell call costs beyond its statements, in statements, to choose by
+/// what a run showed.  Calibrated by cycles, against running all statements
+/// without cells: any cost from 8 to 16 told the faster of the two.
+pub(crate) const CALL_COST: u32 = 12;
+
+/// The same without a run to go by: the dirty-bit scan, the call and the
+/// boundary compare.
 pub(crate) const CELL_CALL_COST: u32 = 24;
 
 /// A byte range and the cells that read it.
 pub type Readers = Vec<(u32, u32, Vec<u32>)>;
+
+/// What an event gate reads: its bit is set when any of it changes.
+#[derive(Clone, Debug, Default, Hash)]
+pub struct GateReads {
+    pub comb: Vec<(u32, u32)>,
+    pub ff: Vec<(u32, u32)>,
+}
 
 /// A byte range and the `(word, mask)` of the cells reading it.
 type MarkedSpan = (u32, u32, Vec<(u32, u64)>);
@@ -106,11 +111,9 @@ pub struct DataflowPlan {
     /// Statement indices per cell, in execution order.  Cells are numbered
     /// in a topological order: a cell only marks cells after it.
     pub cells: Vec<Vec<u32>>,
-    /// Statements a run of each cell executes at most (see `stmt_weight`),
-    /// the unit the settle-entry choice weighs work in: an unrolled loop is
-    /// one top-level statement.
-    pub cell_weight: Vec<u32>,
-    /// Comb ranges each cell writes that a later cell reads.
+    /// Event gates, each a bit past the cells' in the reader tables.
+    pub gates: u32,
+    /// Comb ranges each cell writes that a later cell or a gate reads.
     pub boundary: Vec<Vec<(u32, u32)>>,
     /// `(word, mask)` of the cells reading each cell's boundary outputs.
     pub consumers: Vec<Vec<(u32, u64)>>,
@@ -137,11 +140,24 @@ pub struct DataflowPlan {
     pub writer_cell: Vec<u32>,
     /// What each cell reads, `(is_ff, start, end)` (diagnostics).
     pub cell_inputs: Vec<Vec<(bool, u32, u32)>>,
+    /// Where a run leaves better cells for the next build.
+    #[cfg(not(target_family = "wasm"))]
+    pub regroup: Option<std::sync::Arc<super::regroup::Regroup>>,
 }
 
 impl DataflowPlan {
     pub fn words(&self) -> usize {
         self.cells.len().div_ceil(64)
+    }
+
+    /// Words of a bit per gate.
+    fn gate_words(&self) -> usize {
+        self.gates.div_ceil(64) as usize
+    }
+
+    /// Words ahead of the shadow: the cells' bits, and the gates' twice.
+    fn bit_words(&self) -> usize {
+        self.words() + 2 * self.gate_words()
     }
 
     /// Dirty buffer length in words: the shadow holds every boundary range,
@@ -153,7 +169,7 @@ impl DataflowPlan {
             .flatten()
             .map(|&(a, b)| (b - a) as usize)
             .sum();
-        self.words() + shadow.div_ceil(8)
+        self.bit_words() + shadow.div_ceil(8)
     }
 }
 
@@ -188,6 +204,7 @@ pub struct PartitionSpec<'a> {
     pub always_run: &'a [u32],
     pub cells: u32,
     pub words: usize,
+    pub gates: u32,
     pub ff_base: isize,
     pub comb_base: isize,
 }
@@ -202,6 +219,7 @@ impl<'a> PartitionSpec<'a> {
             always_run: &plan.always_run,
             cells: plan.cells.len() as u32,
             words: plan.buffer_words(),
+            gates: plan.gates,
             ff_base: 0,
             comb_base: 0,
         }
@@ -218,6 +236,33 @@ pub struct CellLayout {
     pub comb_marked: std::sync::Arc<Readers>,
     pub ff_marked: std::sync::Arc<Readers>,
     pub always_run: Vec<u32>,
+    pub gates: GateBits,
+}
+
+/// Where the gates' bits are.  A mark goes to the first `words` from `first`
+/// on and moves to the next `words` at the end of a settle or a commit: an
+/// event marks what its pushes will change, and a gate that ran before the
+/// commit has yet to see it.
+#[derive(Clone, Copy, Debug, Default, Hash)]
+pub struct GateBits {
+    pub first: u32,
+    pub words: u32,
+}
+
+impl GateBits {
+    /// Has the gates see the marks so far.
+    #[inline]
+    pub fn turn(self, dirty: &mut [u64]) {
+        for w in self.first as usize..(self.first + self.words) as usize {
+            dirty[w + self.words as usize] |= std::mem::take(&mut dirty[w]);
+        }
+    }
+
+    /// Has every gate run.
+    pub fn set_all(self, dirty: &mut [u64]) {
+        let at = (self.first + self.words) as usize;
+        dirty[at..at + self.words as usize].fill(u64::MAX);
+    }
 }
 
 impl CellLayout {
@@ -271,6 +316,10 @@ impl CellLayout {
             comb_marked,
             ff_marked,
             always_run,
+            gates: specs.first().map_or(GateBits::default(), |s| GateBits {
+                first: s.cells.div_ceil(64),
+                words: s.gates.div_ceil(64),
+            }),
         }
     }
 
@@ -278,6 +327,20 @@ impl CellLayout {
     /// code that marks them at a store.
     pub fn store_marks(&self) -> MarkTable {
         fold_marks(&self.comb_marked)
+    }
+
+    /// What event code marks, with a fingerprint.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn event_marks(&self) -> (StoreMarks, u128) {
+        crate::backend::jit::runtime::hold_dirty_sink(self.words);
+        let marks = EventMarks {
+            comb: self.store_marks(),
+            ff: self.ff_store_marks(),
+            gates: self.gates,
+        };
+        let mut h = crate::backend::chunk::Fp128::new();
+        std::hash::Hash::hash(&marks, &mut h);
+        (std::sync::Arc::new(marks), h.finish_128())
     }
 
     /// `store_marks` for FF storage, marked at the log push.
@@ -1229,7 +1292,7 @@ fn scc(adj: &[Vec<u32>]) -> Vec<u32> {
     comp
 }
 
-fn splitmix(mut x: u64) -> u64 {
+pub(crate) fn splitmix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -1237,9 +1300,7 @@ fn splitmix(mut x: u64) -> u64 {
 }
 
 /// Statements one run of `s` executes at most: a branch counts its longest
-/// arm, an unrolled loop every statement in it.  A template call counts as
-/// one, which undercounts it under the whole-settle entry, where it runs every
-/// cell of the template.
+/// arm, an unrolled loop every statement in it, a template call as one.
 fn stmt_weight(s: &ProtoStatement) -> u32 {
     let sum = |b: &[ProtoStatement]| b.iter().map(stmt_weight).sum::<u32>();
     match s {
@@ -1266,7 +1327,42 @@ fn stmt_weight(s: &ProtoStatement) -> u32 {
 /// sees their final value.  The analyzer rejects a read of an unassigned
 /// variable in `always_comb` (`UnassignVariable`), and the scheduler orders a
 /// separate assign after the writers of what it reads.
+///
+/// The cells are those an earlier run of `stmts` asked for, if one did.
 pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPlan> {
+    plan_gated(stmts, inputs, &[])
+}
+
+/// `plan`, marking the event gates reading what a cell writes.
+pub fn plan_gated(
+    stmts: &[ProtoStatement],
+    inputs: &OwnerInputs,
+    gates: &[GateReads],
+) -> Option<DataflowPlan> {
+    plan_cells(stmts, inputs, gates, Cells::FromRuns)
+}
+
+/// `plan`, with the cells of `regroup`, which came from another plan of the
+/// same.
+#[cfg(not(target_family = "wasm"))]
+pub fn plan_regrouped(from: &Source, regroup: super::regroup::Regroup) -> Option<DataflowPlan> {
+    let inputs = from.inputs.as_deref()?;
+    plan_cells(&from.stmts, inputs, &from.gates, Cells::Given(regroup))
+}
+
+enum Cells {
+    FromRuns,
+    #[cfg(not(target_family = "wasm"))]
+    Given(super::regroup::Regroup),
+}
+
+#[cfg_attr(target_family = "wasm", allow(unused_variables))]
+fn plan_cells(
+    stmts: &[ProtoStatement],
+    inputs: &OwnerInputs,
+    gates: &[GateReads],
+    wanted: Cells,
+) -> Option<DataflowPlan> {
     let n = stmts.len();
     if n == 0 {
         return None;
@@ -1565,7 +1661,72 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         cell_of[cu] = k;
         cell_size[k as usize] += csize[cu];
     }
-    let ncells = cell_size.len();
+    #[cfg(not(target_family = "wasm"))]
+    let (chosen, regroup) = match wanted {
+        Cells::Given(r) => {
+            if r.cell.len() != topo.len() {
+                return None;
+            }
+            (Some(r.cell.clone()), Some(std::sync::Arc::new(r)))
+        }
+        Cells::FromRuns => super::regroup::choose(stmts, || {
+            let mut unit = vec![0u32; nc];
+            for (u, &c) in topo.iter().enumerate() {
+                unit[c as usize] = u as u32;
+            }
+            let of = |v: &[u32]| topo.iter().map(|&c| v[c as usize]).collect();
+            let named = |v: &[u32]| v.iter().map(|&c| unit[c as usize]).collect();
+            let mut readers: HashMap<(bool, usize, usize), Vec<u32>> = HashMap::default();
+            for (i, x) in io.iter().enumerate() {
+                let spans = x.in_comb.iter().map(|&(a, b)| (false, a, b));
+                for s in spans.chain(x.in_ff.iter().map(|&(a, b)| (true, a, b))) {
+                    let to = readers.entry(s).or_default();
+                    to.push(unit[comp[i] as usize]);
+                }
+            }
+            let mut spans: Vec<_> = readers
+                .into_iter()
+                .map(|((is_ff, a, b), mut readers)| {
+                    readers.sort_unstable();
+                    readers.dedup();
+                    let key = if is_ff { key_ff(a) } else { key_comb(a) };
+                    super::regroup::Span {
+                        is_ff,
+                        start: a as u32,
+                        end: b as u32,
+                        writer: span_writer.get(&key).map(|&c| unit[c as usize]),
+                        readers,
+                    }
+                })
+                .collect();
+            spans.sort_unstable_by_key(|s| (s.is_ff, s.start, s.end));
+            // The elements of a memory are read as one.
+            spans.dedup_by(|b, a| {
+                let one = a.is_ff == b.is_ff
+                    && a.end == b.start
+                    && a.writer.is_none()
+                    && b.writer.is_none()
+                    && a.readers == b.readers;
+                if one {
+                    a.end = b.end;
+                }
+                one
+            });
+            super::regroup::Units {
+                of: named(&comp),
+                weight: of(&cweight),
+                effect: topo.iter().map(|&c| c_effect[c as usize]).collect(),
+                after: topo.iter().map(|&c| named(&cadj[c as usize])).collect(),
+                usual: of(&cell_of),
+                spans,
+            }
+        }),
+    };
+    #[cfg(not(target_family = "wasm"))]
+    for (&c, k) in topo.iter().zip(chosen.into_iter().flatten()) {
+        cell_of[c as usize] = k;
+    }
+    let ncells = cell_of.iter().max().map_or(0, |&k| k as usize + 1);
     let cell = |i: usize| cell_of[comp[i] as usize];
     let mut always_run: Vec<u32> = effects.iter().map(|&i| cell(i)).collect();
     always_run.sort_unstable();
@@ -1610,17 +1771,53 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
     }
     let comb_readers = finish(comb_map);
     let ff_readers = finish(ff_map);
-    let comb_marked = std::sync::Arc::new(finish(comb_out));
-    let ff_marked = std::sync::Arc::new(finish(ff_out));
+    let first_gate = ncells.div_ceil(64) * 64;
+    let gated = |ranges: &dyn Fn(&GateReads) -> &Vec<(u32, u32)>| -> Readers {
+        let mut v: Readers = Vec::new();
+        for (g, reads) in gates.iter().enumerate() {
+            let bit = (first_gate + g) as u32;
+            v.extend(ranges(reads).iter().map(|&(a, b)| (a, b, vec![bit])));
+        }
+        merge_overlaps(v)
+    };
+    let gates_comb = gated(&|g| &g.comb);
+    let gates_ff = gated(&|g| &g.ff);
+    let marked = |cells: Readers, gates: &Readers| {
+        std::sync::Arc::new(merge_overlaps([cells, gates.clone()].concat()))
+    };
+    let comb_marked = marked(finish(comb_out), &gates_comb);
+    let ff_marked = marked(finish(ff_out), &gates_ff);
+    // What each span a cell writes marks, the gates' bits after the cells'.
+    let to_mark =
+        |readers: &Readers, gates: &Readers, out: &dyn Fn(&StmtIo) -> &Vec<(usize, usize)>| {
+            let mut all: std::collections::BTreeMap<(u32, u32), Vec<u32>> =
+                readers.iter().map(|r| ((r.0, r.1), r.2.clone())).collect();
+            if !gates.is_empty() {
+                let written: std::collections::BTreeSet<(usize, usize)> =
+                    io.iter().flat_map(|x| out(x).iter().copied()).collect();
+                for (a, b) in written {
+                    let mut bits = Vec::new();
+                    crate::ir::for_each_reader(gates, a, b, |g| bits.push(g));
+                    bits.sort_unstable();
+                    bits.dedup();
+                    if !bits.is_empty() {
+                        all.entry((a as u32, b as u32)).or_default().extend(bits);
+                    }
+                }
+            }
+            all
+        };
+    let comb_marks = to_mark(&comb_readers, &gates_comb, &|x| &x.out_comb);
+    let ff_marks = to_mark(&ff_readers, &gates_ff, &|x| &x.out_ff);
 
     let mut spans_of: Vec<Vec<MarkedSpan>> = vec![Vec::new(); ncells];
     let mut consumers: Vec<Vec<(u32, u64)>> = vec![Vec::new(); ncells];
     let mut mark_always = vec![false; ncells];
-    let spans = comb_readers
+    let spans = comb_marks
         .iter()
         .map(|r| (false, r))
-        .chain(ff_readers.iter().map(|r| (true, r)));
-    for (is_ff, (a, b, readers)) in spans {
+        .chain(ff_marks.iter().map(|r| (true, r)));
+    for (is_ff, ((a, b), readers)) in spans {
         let key = if is_ff {
             key_ff(*a as usize)
         } else {
@@ -1704,13 +1901,9 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         c.sort_unstable();
         c.dedup();
     }
-    let cell_weight = cells
-        .iter()
-        .map(|c| c.iter().map(|&i| weight[i as usize]).sum())
-        .collect();
     Some(DataflowPlan {
         cells,
-        cell_weight,
+        gates: gates.len() as u32,
         boundary,
         consumers,
         range_consumers,
@@ -1723,143 +1916,117 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         written,
         writer_cell,
         cell_inputs,
+        #[cfg(not(target_family = "wasm"))]
+        regroup,
     })
 }
 
-/// A planned dataflow settle and its compiled module.
+/// A planned dataflow settle and its compiled cells.
 pub struct DataflowRt {
     pub plan: DataflowPlan,
-    /// Empty until the `.so` lands, and for good without AOT-C.
-    #[cfg(not(target_family = "wasm"))]
-    pub cell: crate::backend::aot_c::emit::AotCell,
-    /// `(offset, bytes)` kept in C locals, never stored to the buffer.
+    /// `(offset, bytes)` the cells keep in registers, never stored.
     pub localized: Vec<(isize, usize)>,
-    /// The same cells compiled by Cranelift, run while `cell` is empty.
     #[cfg(not(target_family = "wasm"))]
-    pub jit: Option<DataflowJit>,
-    /// No `.so` is coming: the Cranelift cells are the settle, not a stopgap.
-    pub jit_only: bool,
+    pub jit: DataflowJit,
+    #[cfg(not(target_family = "wasm"))]
+    pub source: std::sync::Arc<Source>,
+    /// Whether the cells are laid out by what a run counted.
+    #[cfg(not(target_family = "wasm"))]
+    pub laid_out: bool,
 }
 
-/// One Cranelift function per cell, indexed like `DataflowPlan::cells`.
+/// What a compile of cells knows of the runs of their blocks.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy)]
+pub enum CellRuns<'a> {
+    Unknown,
+    /// These cells are to count them.
+    Count(&'a [bool]),
+    /// What each cell of such a compile counted; one that did not count
+    /// stays as it is.
+    Counted(&'a [Option<Code>]),
+}
+
+/// What a dataflow settle is planned and compiled from.
+#[cfg(not(target_family = "wasm"))]
+pub struct Source {
+    pub stmts: std::sync::Arc<Vec<ProtoStatement>>,
+    pub inputs: Option<std::sync::Arc<OwnerInputs>>,
+    pub localize: Option<crate::backend::LocalizeInfo>,
+    pub gates: Vec<GateReads>,
+    pub config: crate::ir::Config,
+    /// Where the settle is kept for other builds.
+    pub key: u128,
+}
+
+/// How a compile runs.
+#[cfg(not(target_family = "wasm"))]
+pub struct Limits {
+    pub threads: usize,
+    /// Set when nobody wants the result any more.
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Default for Limits {
+    fn default() -> Self {
+        let threads = std::thread::available_parallelism().map_or(1, |p| p.get());
+        Limits {
+            threads: threads.clamp(1, 8),
+            stop: Default::default(),
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Limits {
+    pub fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// One function per cell, indexed like `DataflowPlan::cells`.
 #[cfg(not(target_family = "wasm"))]
 pub struct DataflowJit {
-    /// `None` for a cell Cranelift could not compile; `interp` holds it.
+    /// `None` for a cell that did not compile; `interp` holds it.
     /// Called through `call_cell`, not directly.
     pub funcs: Vec<Option<crate::FuncPtr>>,
     /// The cells the dispatcher interprets, with their statements.
     pub interp: Vec<(usize, Vec<ProtoStatement>)>,
-    /// `(offset, bytes)` the cells keep in registers, never stored.
-    pub localized: Vec<(isize, usize)>,
-    /// The whole settle loop over `table`, when every cell compiled.
+    /// The settle loop over `table`, when every cell compiled.
     pub dispatch: Option<crate::FuncPtr>,
-    whole: WholeSettle,
     _table: Box<[crate::FuncPtr]>,
+    /// What the cells count in, if they do.
+    _counters: Vec<Counters>,
     _keepalive: Vec<memmap2::Mmap>,
 }
 
-/// All cells one after another for the whole-settle mode, compiled when
-/// something first asks for them.
+/// Compile every cell of `planned`, in parallel. The code comes back too when
+/// some of it counts.
 #[cfg(not(target_family = "wasm"))]
-struct WholeSettle {
-    stmts: std::sync::Arc<Vec<ProtoStatement>>,
-    config: crate::ir::Config,
-    /// Per cell, the ranges it keeps in registers.
-    locals: Vec<Vec<(isize, usize)>>,
-    key: Option<crate::backend::code_cache::Key>,
-    code: std::sync::OnceLock<Option<WholeCode>>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-struct WholeCode {
-    funcs: Vec<crate::FuncPtr>,
-    _keepalive: Vec<memmap2::Mmap>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl DataflowJit {
-    /// The functions that run every cell of `plan` in order, without marks.
-    pub fn whole(&self, plan: &DataflowPlan) -> Option<&[crate::FuncPtr]> {
-        let code = self.whole.code.get_or_init(|| self.whole.compile(plan));
-        code.as_ref().map(|c| &c.funcs[..])
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl WholeSettle {
-    fn compile(&self, plan: &DataflowPlan) -> Option<WholeCode> {
-        if !crate::backend::lir::events_enabled() {
-            return None;
-        }
-        // Whole cells only: what a cell leaves to others has to be stored.
-        type Part = (Vec<ProtoStatement>, Vec<(isize, usize)>);
-        let mut parts: Vec<Part> = Vec::new();
-        let most = crate::ir::module::jit_chunk_size();
-        for (cell, locals) in plan.cells.iter().zip(&self.locals) {
-            let fits = |p: &Part| p.0.len() + cell.len() <= most;
-            if !parts.last().is_some_and(fits) {
-                parts.push(Default::default());
-            }
-            let (body, dead) = parts.last_mut()?;
-            body.extend(cell.iter().map(|&i| self.stmts[i as usize].clone()));
-            dead.extend(locals);
-        }
-        let mut code = WholeCode {
-            funcs: Vec::new(),
-            _keepalive: Vec::new(),
-        };
-        use crate::backend::{code_cache, cranelift::runtime};
-        let four = self.config.use_4state;
-        parts.retain(|p| !p.0.is_empty());
-        let found = self.key.and_then(code_cache::load);
-        let kept = found.and_then(|c| c.into_iter().collect::<Option<Vec<_>>>());
-        let codes = match kept {
-            Some(c) if c.len() == parts.len() => c,
-            _ => {
-                let made = parts.iter().map(|(b, d)| runtime::word_settle(b, d, four));
-                let made = made.collect::<Option<Vec<_>>>()?;
-                if let Some(key) = self.key {
-                    code_cache::save(key, &made.iter().map(Some).collect::<Vec<_>>());
-                }
-                made
-            }
-        };
-        for (c, (body, _)) in codes.iter().zip(&parts) {
-            let (f, keep) = runtime::place_words(c, &[], body)?;
-            code.funcs.push(f);
-            code._keepalive.extend(keep);
-        }
-        Some(code)
-    }
-}
-
-/// Compile every cell with Cranelift, in parallel, to run until the `.so`
-/// lands.
-#[cfg(not(target_family = "wasm"))]
-pub fn compile_jit(
-    config: &crate::ir::Config,
-    all: &std::sync::Arc<Vec<ProtoStatement>>,
-    plan: &DataflowPlan,
-    localize: Option<&crate::backend::LocalizeInfo>,
-) -> Option<DataflowJit> {
-    let stmts = &all[..];
+pub fn compile(
+    source: std::sync::Arc<Source>,
+    planned: DataflowPlan,
+    limits: &Limits,
+    runs: CellRuns,
+) -> Option<(DataflowRt, Vec<Option<Code>>)> {
+    let plan = &planned;
+    let config = &source.config;
+    let stmts = &source.stmts[..];
     use crate::backend::code_cache;
-    use crate::backend::cranelift::runtime::{
-        CellWatch, PERFMAP_CELL, build_cell_binary, place_words, word_cell,
+    use crate::backend::jit::runtime::{
+        CellWatch, PERFMAP_CELL, class_cell, place_words, word_cell,
     };
     let t = std::time::Instant::now();
     let n = plan.cells.len();
-    let locals: Vec<Vec<(isize, usize)>> = match localize {
-        Some(info) if crate::backend::native::cell_locals() => {
-            crate::backend::aot_c::emit::dataflow_cell_locals(stmts, plan, info)
-        }
-        _ => vec![Vec::new(); n],
+    let locals: Vec<Vec<(isize, usize)>> = match &source.localize {
+        Some(info) => crate::backend::cell_locals::cell_locals(stmts, plan, info),
+        None => vec![Vec::new(); n],
     };
     let locals = &locals;
-    // Where each comparing cell's range shadows start, as the AOT-C settle
-    // lays them out past the dirty words.
+    // Where each comparing cell's range shadows start, past the dirty words.
     let shadows: Vec<Option<u32>> = {
-        let mut at = (plan.words() * 8) as u32;
+        let mut at = (plan.bit_words() * 8) as u32;
         (0..n)
             .map(|k| {
                 let b = &plan.boundary[k];
@@ -1879,24 +2046,45 @@ pub fn compile_jit(
             .map(|&i| stmts[i as usize].clone())
             .collect()
     };
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |p| p.get())
-        .clamp(1, 8);
-    let per = n.div_ceil(threads).max(1);
-    enum Compiled {
-        Code(crate::backend::native::Code),
-        Placed(crate::FuncPtr, Option<memmap2::Mmap>),
-        No,
-    }
+    let class_calls = {
+        let is_call =
+            |s: &ProtoStatement| matches!(s, ProtoStatement::CompiledBlock(c) if c.hier.is_some());
+        if stmts.iter().any(is_call) {
+            let cells: Vec<Vec<&ProtoStatement>> = plan
+                .cells
+                .iter()
+                .map(|c| c.iter().map(|&i| &stmts[i as usize]).collect())
+                .collect();
+            crate::ir::hier_cells::call_batches(&cells, plan)
+        } else {
+            HashMap::default()
+        }
+    };
+    let class_call = |k: usize| -> Option<crate::backend::lir::ClassCall> {
+        let [i] = plan.cells[k][..] else {
+            return None;
+        };
+        let ProtoStatement::CompiledBlock(c) = &stmts[i as usize] else {
+            return None;
+        };
+        let batch = class_calls.get(&k).map_or(&[][..], |m| &m[1..]);
+        Some(crate::backend::lir::ClassCall {
+            run: c.hier.as_ref()?.run,
+            batch: batch.iter().map(|m| (m.0 as u32, m.4)).collect(),
+        })
+    };
+    let class_call = &class_call;
+    let per = n.div_ceil(limits.threads).max(1);
     let key = code_cache::key("cells", stmts, (plan, locals, config.use_4state));
-    let found = key.and_then(code_cache::load).filter(|c| c.len() == n);
+    let kept = |key: Option<code_cache::Key>| {
+        let key = key.filter(|_| matches!(runs, CellRuns::Unknown))?;
+        code_cache::load(key).filter(|c| c.len() == n)
+    };
+    let found = kept(key.map(code_cache::Key::laid_out));
+    let laid_out = found.is_some() || matches!(runs, CellRuns::Counted(_));
+    let found = found.or_else(|| kept(key));
     let hit = found.is_some();
-    let kept = found.map(|c| {
-        c.into_iter()
-            .map(|c| c.map_or(Compiled::No, Compiled::Code))
-            .collect()
-    });
-    let results: Vec<Compiled> = kept.unwrap_or_else(|| {
+    let mut results: Vec<Option<Code>> = found.unwrap_or_else(|| {
         std::thread::scope(|sc| {
             let handles: Vec<_> = (0..n)
                 .step_by(per)
@@ -1905,35 +2093,43 @@ pub fn compile_jit(
                         .stack_size(crate::IR_WALK_STACK_BYTES)
                         .spawn_scoped(sc, move || {
                             (lo..(lo + per).min(n))
+                                .take_while(|_| !limits.stopped())
                                 .map(|k| {
+                                    let counted;
+                                    let runs = match runs {
+                                        CellRuns::Unknown => Runs::Unknown,
+                                        CellRuns::Count(of) if of[k] => Runs::Count,
+                                        CellRuns::Count(_) => Runs::Unknown,
+                                        CellRuns::Counted(by) => {
+                                            let code = by[k].as_ref()?;
+                                            let Some(n) = &code.counters else {
+                                                return Some(code.clone());
+                                            };
+                                            counted = n.read();
+                                            Runs::Known(&counted)
+                                        }
+                                    };
                                     let watch = CellWatch {
                                         boundary: &plan.boundary[k],
                                         consumers: &plan.consumers[k],
                                         always: plan.mark_always[k],
-                                        shadow: shadows[k]
-                                            .filter(|_| crate::backend::native::enabled())
-                                            .map(|at| {
-                                                let r = plan.range_consumers.get(k);
-                                                (r.map_or(&[][..], |v| v.as_slice()), at)
-                                            }),
-                                        own:
-                                            crate::backend::cranelift::runtime::cells_return_marks()
-                                                .then_some((k / 64) as u32),
+                                        shadow: shadows[k].map(|at| {
+                                            let r = plan.range_consumers.get(k);
+                                            (r.map_or(&[][..], |v| v.as_slice()), at)
+                                        }),
+                                        on_run: &[],
+                                        own: (k / 64) as u32,
                                     };
+                                    if let Some(call) = class_call(k) {
+                                        return class_cell(call, &watch);
+                                    }
                                     crate::backend::native::census::record(
                                         &format!("k{k}of{n}"),
                                         &body(k),
                                     );
-                                    if let Some(c) = word_cell(config, &body(k), &watch, &locals[k])
-                                    {
-                                        return Compiled::Code(c);
-                                    }
-                                    PERFMAP_CELL.with(|c| c.set(Some((k, n))));
-                                    let r = build_cell_binary(config, body(k), &watch, &locals[k]);
-                                    PERFMAP_CELL.with(|c| c.set(None));
-                                    r.map_or(Compiled::No, |(f, m)| Compiled::Placed(f, m))
+                                    word_cell(config, &body(k), &watch, &locals[k], true, runs)
                                 })
-                                .collect::<Vec<Compiled>>()
+                                .collect::<Vec<Option<Code>>>()
                         })
                 })
                 .collect();
@@ -1946,29 +2142,25 @@ pub fn compile_jit(
     if results.len() != n {
         return None;
     }
-    let placed = |c: &Compiled| matches!(c, Compiled::Placed(..));
-    if let Some(key) = key.filter(|_| !hit && !results.iter().any(placed)) {
-        let codes = results.iter().map(|c| match c {
-            Compiled::Code(c) => Some(c),
-            _ => None,
-        });
-        code_cache::save(key, &codes.collect::<Vec<_>>());
+    let to = match runs {
+        CellRuns::Unknown => key.filter(|_| !hit),
+        CellRuns::Count(_) => None,
+        CellRuns::Counted(_) => key.map(code_cache::Key::laid_out),
+    };
+    if let Some(key) = to {
+        code_cache::save(key, &results.iter().map(Option::as_ref).collect::<Vec<_>>());
     }
     let mut funcs = Vec::with_capacity(n);
     let mut interp = Vec::new();
     let mut keep = Vec::new();
-    for (k, r) in results.into_iter().enumerate() {
-        let r = match r {
-            Compiled::Code(c) => {
-                PERFMAP_CELL.with(|c| c.set(Some((k, n))));
-                let r = place_words(&c, &[], &body(k));
-                PERFMAP_CELL.with(|c| c.set(None));
-                r
-            }
-            Compiled::Placed(f, m) => Some((f, m)),
-            Compiled::No => None,
-        };
-        match r {
+    for (k, r) in results.iter().enumerate() {
+        let placed = r.as_ref().and_then(|c| {
+            PERFMAP_CELL.with(|c| c.set(Some((k, n))));
+            let r = place_words(c, &[], &body(k));
+            PERFMAP_CELL.with(|c| c.set(None));
+            r
+        });
+        match placed {
             Some((f, m)) => {
                 funcs.push(Some(f));
                 keep.extend(m);
@@ -2003,30 +2195,42 @@ pub fn compile_jit(
     let dispatch = if table.is_empty() {
         None
     } else {
-        crate::backend::cranelift::runtime::build_cell_dispatcher(&table).map(|(f, m)| {
+        crate::backend::jit::runtime::build_cell_dispatcher(&table).map(|(f, m)| {
             keep.extend(m);
             f
         })
     };
-    Some(DataflowJit {
+    let jit = DataflowJit {
         funcs,
         interp,
-        localized,
         dispatch,
-        whole: WholeSettle {
-            stmts: all.clone(),
-            config: config.clone(),
-            // An interpreted cell reads what the others leave it.
-            locals: match table.is_empty() {
-                true => vec![Vec::new(); n],
-                false => locals.clone(),
-            },
-            key: key.filter(|_| !table.is_empty()).map(|k| k.also("whole")),
-            code: Default::default(),
-        },
         _table: table,
+        _counters: results
+            .iter()
+            .flatten()
+            .filter_map(|c| c.counters.clone())
+            .collect(),
         _keepalive: keep,
-    })
+    };
+    let rt = DataflowRt {
+        plan: planned,
+        localized,
+        jit,
+        source,
+        laid_out,
+    };
+    if !matches!(runs, CellRuns::Count(_)) {
+        results.clear();
+    }
+    // Only the counters of these are of use from here on.
+    for c in results
+        .iter_mut()
+        .flatten()
+        .filter(|c| c.counters.is_some())
+    {
+        c.bytes = Vec::new();
+    }
+    Some((rt, results))
 }
 
 /// Dataflow settles by the comb pipeline's structural key: a module converted
@@ -2072,18 +2276,13 @@ pub fn cache_key(
     comb_key: u128,
     config: &crate::ir::Config,
     localize: Option<&crate::backend::LocalizeInfo>,
+    gates: &[GateReads],
 ) -> u128 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    // An async cell lands later, with Cranelift cells built to bridge the gap.
-    config.aot_c_async.hash(&mut h);
-    config.aot_c.hash(&mut h);
     // The FF layout the plan's FF spans and next-slot aliases come from.
     config.disable_ff_opt.hash(&mut h);
-    // A dump comes from the compile that asked for it.
-    config.dump_cranelift.hash(&mut h);
-    config.dump_asm.hash(&mut h);
-    // The bytes the emitter may keep in C locals.
+    // The bytes a cell may keep in registers.
     localize
         .map(|(block, ranges)| {
             let mut block: Vec<isize> = block.iter().copied().collect();
@@ -2091,6 +2290,7 @@ pub fn cache_key(
             (block, ranges)
         })
         .hash(&mut h);
+    gates.hash(&mut h);
     comb_key ^ u128::from(h.finish())
 }
 
@@ -2135,6 +2335,17 @@ pub fn cache_put(key: u128, rt: std::sync::Arc<DataflowRt>) {
     }
 }
 
+/// Has the builds to come use `new` where they would have used `old`.
+#[cfg(not(target_family = "wasm"))]
+pub fn cache_replace(old: &DataflowRt, new: &std::sync::Arc<DataflowRt>) {
+    if let Ok(mut c) = CACHE.lock()
+        && let Some(CacheSlot::Done(rt)) = c.as_mut().and_then(|m| m.get_mut(&old.source.key))
+        && std::ptr::eq(&**rt, old)
+    {
+        *rt = new.clone();
+    }
+}
+
 /// A byte range `[lo, hi)` with the `(word, mask)` dirty bits of the cells
 /// reading it.
 pub type MarkSpan = (u32, u32, Vec<(u32, u64)>);
@@ -2147,28 +2358,10 @@ pub type MarkTable = Vec<MarkSpan>;
 pub struct EventMarks {
     pub comb: MarkTable,
     pub ff: MarkTable,
+    pub gates: GateBits,
 }
 
 pub type StoreMarks = std::sync::Arc<EventMarks>;
-
-/// The comb range a store statement can write, or `None` for anything else.
-pub fn store_span(stmt: &ProtoStatement) -> Option<(u32, u32)> {
-    match stmt {
-        ProtoStatement::Assign(a) => match a.dst {
-            VarOffset::Comb(off) if off >= 0 => Some((off as u32, off as u32 + 1)),
-            _ => None,
-        },
-        ProtoStatement::AssignDynamic(a) => match a.dst_base {
-            VarOffset::Comb(base) if base >= 0 => {
-                let nb = crate::ir::native_bytes(a.dst_width).max(1);
-                let (lo, hi) = crate::ir::strided_span(base, a.dst_stride, a.dst_num_elements, nb)?;
-                Some((u32::try_from(lo.max(0)).ok()?, u32::try_from(hi).ok()?))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
 
 /// The marked ranges `[lo, hi)` overlaps: their combined span and the dirty
 /// bits of all of them.  `None` when it overlaps none.
@@ -2190,7 +2383,7 @@ fn table_hits(table: &MarkTable, lo: u32, hi: u32) -> Option<MarkSpan> {
 }
 
 /// Does `stmt` write a marked comb byte anywhere inside it?
-pub fn writes_marked(stmt: &ProtoStatement, marks: &StoreMarks) -> bool {
+fn writes_marked(stmt: &ProtoStatement, marks: &StoreMarks) -> bool {
     let (mut ins, mut outs) = (Vec::new(), Vec::new());
     stmt.gather_variable_offsets(&mut ins, &mut outs);
     outs.iter().any(|o| match o {
@@ -2200,18 +2393,6 @@ pub fn writes_marked(stmt: &ProtoStatement, marks: &StoreMarks) -> bool {
         VarOffset::Comb(_) => true,
         _ => false,
     })
-}
-
-/// Does `stmt` write FF storage, or run code compiled without the marks (a
-/// `CompiledBlock` reused from another instance)?  The Cranelift event codegen
-/// marks the FF pushes it emits itself, nothing else.
-pub fn writes_ff_unmarked(stmt: &ProtoStatement) -> bool {
-    if matches!(stmt, ProtoStatement::CompiledBlock(_)) {
-        return true;
-    }
-    let (mut ins, mut outs) = (Vec::new(), Vec::new());
-    stmt.gather_variable_offsets(&mut ins, &mut outs);
-    outs.iter().any(|o| o.is_ff())
 }
 
 /// Does `s` contain a statement matching `leaf`?
@@ -2245,54 +2426,16 @@ fn is_readmemh(s: &ProtoStatement) -> bool {
     )
 }
 
-/// Are all of `stmts`' FF writes log pushes the Cranelift event codegen marks?
-pub fn ff_pushes_all_marked(stmts: &[ProtoStatement]) -> bool {
-    !stmts.iter().any(|s| {
-        contains(s, &|s| {
-            matches!(s, ProtoStatement::CompiledBlock(_)) || is_readmemh(s)
-        })
-    })
-}
-
-/// Are all of `stmts`' marked comb writes stores that the Cranelift event
-/// codegen wraps with a mark?
-pub fn stores_all_marked(stmts: &[ProtoStatement], marks: &StoreMarks) -> bool {
-    if stmts.iter().any(|s| contains(s, &is_readmemh)) {
-        return false;
-    }
-    stmts.iter().all(|s| match s {
-        ProtoStatement::Assign(_) | ProtoStatement::AssignDynamic(_) => {
-            store_span(s).is_some() || !writes_marked(s, marks)
-        }
-        ProtoStatement::If(x) => {
-            stores_all_marked(&x.true_side, marks) && stores_all_marked(&x.false_side, marks)
-        }
-        ProtoStatement::Case(x) => {
-            x.arms.iter().all(|a| stores_all_marked(&a.body, marks))
-                && stores_all_marked(&x.default, marks)
-        }
-        ProtoStatement::SequentialBlock(v) => stores_all_marked(v, marks),
-        // The body's stores are marked one by one; the loop variable is
-        // written without a mark.
-        ProtoStatement::For(x) => {
-            let var_marked = match x.var_offset {
-                VarOffset::Comb(off) if off >= 0 => {
-                    store_hits(marks, off as u32, off as u32 + 1).is_some()
-                }
-                VarOffset::Comb(_) => true,
-                VarOffset::Ff(_) => false,
-            };
-            !var_marked && stores_all_marked(&x.body, marks)
-        }
-        _ => !writes_marked(s, marks),
-    })
+/// Can `stmt`, interpreted, change something without marking its readers?
+pub fn changes_unmarked(stmt: &ProtoStatement, marks: &StoreMarks) -> bool {
+    writes_marked(stmt, marks) || stmt.writes_ff() || contains(stmt, &is_readmemh)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::opt::owners::FfOwner;
-    use crate::ir::{ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement};
+    use crate::ir::{ExpressionContext, ProtoAssignStatement};
     use veryl_analyzer::value::{Value, ValueU64};
     use veryl_parser::token_range::TokenRange;
 
@@ -2311,66 +2454,11 @@ mod tests {
         assert_eq!(merge_word_masks(pairs), scanned);
     }
 
-    fn dynamic_store(base: isize, stride: isize, n: usize, width: usize) -> ProtoStatement {
-        let index = ProtoExpression::Value {
-            value: Value::U64(ValueU64 {
-                payload: 0,
-                mask_xz: 0,
-                width: 8,
-                signed: false,
-            }),
-            width: 8,
-            expr_context: ExpressionContext {
-                width: 8,
-                signed: false,
-            },
-        };
-        ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
-            dst_base: VarOffset::Comb(base),
-            dst_stride: stride,
-            dst_num_elements: n,
-            dst_index_expr: index.clone(),
-            dst_width: width,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr: index,
-            dst_ff_current_base_offset: -1,
-            comb_direct: false,
-        }))
-    }
-
-    #[test]
-    fn store_span_covers_every_element_for_either_stride() {
-        // Four 2-byte elements, element 0 at 0x20.
-        assert_eq!(
-            store_span(&dynamic_store(0x20, 2, 4, 16)),
-            Some((0x20, 0x28))
-        );
-        assert_eq!(
-            store_span(&dynamic_store(0x20, -2, 4, 16)),
-            Some((0x1a, 0x22))
-        );
-        // Elements padded apart: the span ends at the last element's bytes.
-        assert_eq!(
-            store_span(&dynamic_store(0x20, 8, 3, 32)),
-            Some((0x20, 0x34))
-        );
-        assert_eq!(
-            store_span(&dynamic_store(0x20, -8, 3, 32)),
-            Some((0x10, 0x24))
-        );
-        assert_eq!(
-            store_span(&dynamic_store(0x20, -2, 1, 16)),
-            Some((0x20, 0x22))
-        );
-    }
-
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn cache_key_tells_compile_configs_apart() {
         let base = crate::ir::Config::default();
-        let key = |config: &crate::ir::Config, localize| cache_key(7, config, localize);
+        let key = |config: &crate::ir::Config, localize| cache_key(7, config, localize, &[]);
         let block: crate::backend::LocalizeInfo = ([4, 12].into_iter().collect(), vec![]);
         let same: crate::backend::LocalizeInfo = ([12, 4].into_iter().collect(), vec![]);
         let other: crate::backend::LocalizeInfo = ([4].into_iter().collect(), vec![]);
@@ -2378,18 +2466,11 @@ mod tests {
         assert_eq!(key(&base, Some(&block)), key(&base, Some(&same)));
         assert_ne!(key(&base, Some(&block)), key(&base, Some(&other)));
         assert_ne!(key(&base, None), key(&base, Some(&block)));
-        for config in [
-            crate::ir::Config {
-                aot_c_async: true,
-                ..base.clone()
-            },
-            crate::ir::Config {
-                disable_ff_opt: true,
-                ..base.clone()
-            },
-        ] {
-            assert_ne!(key(&base, None), key(&config, None), "{config:?}");
-        }
+        let no_ff_opt = crate::ir::Config {
+            disable_ff_opt: true,
+            ..base.clone()
+        };
+        assert_ne!(key(&base, None), key(&no_ff_opt, None));
     }
 
     #[test]
@@ -2465,7 +2546,6 @@ mod tests {
             ff_owner: FfOwner::default(),
             ff_node: Vec::new(),
             comb_var: Vec::new(),
-            event_written_comb: Vec::new(),
             ff_next_alias: Vec::new(),
             tour: std::sync::OnceLock::new(),
         }
@@ -2504,11 +2584,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_weighs_the_statements_nested_in_it() {
+    fn a_block_weighs_the_statements_nested_in_it() {
         // A block of three writes is one top-level statement but three
         // statements of work, as an unrolled loop is.
         let v = |i: isize| i * 8;
-        let stmts = vec![
+        let stmts = [
             ProtoStatement::SequentialBlock(vec![
                 assign(v(3), v(0)),
                 assign(v(4), v(1)),
@@ -2516,11 +2596,7 @@ mod tests {
             ]),
             assign(v(6), v(3)),
         ];
-        let p = plan(&stmts, &inputs(7)).expect("plannable");
-        let total: u32 = p.cell_weight.iter().sum();
-        assert_eq!(p.cell_weight.len(), p.cells.len());
-        assert_eq!(total, 4, "{:?} {:?}", p.cells, p.cell_weight);
-        assert!(p.cell_weight[cell_of(&p, 0)] >= 3);
+        assert_eq!(stmts.each_ref().map(stmt_weight), [3, 1]);
     }
 
     #[test]
@@ -2847,6 +2923,7 @@ mod tests {
     #[test]
     fn a_store_inside_a_span_hits_it() {
         let marks: StoreMarks = std::sync::Arc::new(EventMarks {
+            gates: Default::default(),
             comb: vec![
                 (0, 4, vec![(0, 1)]),
                 (8, 16, vec![(0, 2)]),

@@ -19,13 +19,23 @@ impl Words {
         (Words { f, at }, params)
     }
 
-    pub fn finish(mut self, result: Option<Value>) -> wir::Func {
+    /// What a cell finds of its dirty word past its four words: the bits its
+    /// caller has yet to run.
+    pub fn fifth(&mut self) -> Value {
+        self.f.param(self.at, Ty::I64)
+    }
+
+    pub fn ret(&mut self, result: Option<Value>) {
         self.f.push(self.at, Op::Return(result), None);
+    }
+
+    pub fn finish(mut self, result: Option<Value>) -> wir::Func {
+        self.ret(result);
         self.f.drop_unreachable();
         self.f
     }
 
-    fn make(&mut self, op: Op, ty: Ty) -> Value {
+    pub fn make(&mut self, op: Op, ty: Ty) -> Value {
         let i = self.f.push(self.at, op, Some(ty));
         self.f.result(i)
     }
@@ -112,6 +122,15 @@ impl Words {
         self.make(Op::Symbol(s), Ty::I64)
     }
 
+    /// Keeps `words` with the code and returns where, past `Symbol::Data(0)`.
+    pub fn table_of(&mut self, words: &[u64]) -> u32 {
+        let data = &mut self.f.data;
+        data.resize(data.len().next_multiple_of(8), 0);
+        let at = data.len() as u32;
+        data.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        at
+    }
+
     /// Text kept with the code.
     pub fn text(&mut self, s: &str) -> Value {
         let at = self.f.data.len() as u32;
@@ -165,6 +184,25 @@ impl Words {
     pub fn enter(&mut self, b: wir::Block) {
         self.f.place(b);
         self.at = b;
+    }
+}
+
+/// Operations with a constant of the first operand's type.
+#[cfg(test)]
+impl Words {
+    fn like(&mut self, a: Value, k: u64) -> Value {
+        let ty = self.f.ty(a);
+        self.make(Op::Const(k & ty.mask()), ty)
+    }
+
+    pub fn imm(&mut self, op: Bin, a: Value, k: u64) -> Value {
+        let k = self.like(a, k);
+        self.bin(op, a, k)
+    }
+
+    pub fn cmp_imm(&mut self, cond: Cond, a: Value, k: u64) -> Value {
+        let k = self.like(a, k);
+        self.cmp(cond, a, k)
     }
 }
 

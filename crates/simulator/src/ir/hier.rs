@@ -11,8 +11,7 @@
 //! with the same label vector across all instances form one class; ordering
 //! classes by that label keeps the parent's block graph acyclic.
 
-use crate::backend::registry::compile_chunks_parallel;
-use crate::backend::{ChunkArtifact, CompileCtx};
+use crate::backend::ChunkArtifact;
 use crate::ir::big_array::BigArrayFold;
 use crate::ir::context::Context;
 use crate::ir::statement::{CompiledBlockStatement, ProtoStatement};
@@ -522,7 +521,7 @@ struct SharedChunk {
 
 /// Dataflow cells over a template's statements, and the comb offsets its
 /// events write.
-type CellsPlan = (Vec<Vec<u32>>, HashSet<isize>);
+type CellsPlan = (crate::ir::opt::dataflow::DataflowPlan, HashSet<isize>);
 
 /// A template's one-pass comb schedule, in the reference instance's
 /// coordinates, and its compiled classes per partition.
@@ -538,6 +537,8 @@ pub(crate) struct HierTemplate {
     /// The dataflow plan's cells over `sorted`, and the comb offsets the
     /// template's events write; `None` when the plan declined.
     cells_plan: std::sync::OnceLock<Option<CellsPlan>>,
+    /// See `fingerprint`; taken once the cells are planned.
+    identity: std::sync::OnceLock<u128>,
     cells: Mutex<HashMap<u64, Option<Arc<crate::ir::hier_cells::HierCells>>>>,
 }
 
@@ -564,7 +565,7 @@ pub(crate) fn fingerprint(instances: &[HierInstance]) -> u128 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for i in instances {
-        i.template.fingerprint.hash(&mut h);
+        i.template.fingerprint().hash(&mut h);
         i.ff_delta.hash(&mut h);
         i.comb_delta.hash(&mut h);
     }
@@ -651,11 +652,10 @@ impl HierTemplate {
     pub(crate) fn build(
         context: &mut Context,
         name: StrId,
-        mut stmts: Vec<ProtoStatement>,
+        stmts: Vec<ProtoStatement>,
         ff_start: isize,
         comb_start: isize,
     ) -> Result<Arc<HierTemplate>, Vec<ProtoStatement>> {
-        crate::ir::comb_layout::expand_compiled_blocks(&mut stmts);
         let backup = stmts.clone();
         let use_4state = context.config.use_4state;
         let comb_total = &mut context.comb_total_bytes;
@@ -712,7 +712,7 @@ impl HierTemplate {
                 return Err(sorted);
             }
         }
-        let fingerprint = crate::backend::registry::comb_list_fingerprint(use_4state, &sorted, 0);
+        let fingerprint = crate::backend::chunk::comb_list_fingerprint(use_4state, &sorted, 0);
         if diag() {
             eprintln!("[hier] {name}: template of {} statements", sorted.len());
         }
@@ -723,12 +723,22 @@ impl HierTemplate {
             fingerprint,
             compiled: Mutex::default(),
             cells_plan: std::sync::OnceLock::new(),
+            identity: std::sync::OnceLock::new(),
             cells: Mutex::default(),
         }))
     }
 
+    /// Of the statements and the cells they are cut into, which a run may
+    /// have changed since another build of the same: the parent's cells mark
+    /// them by number.
     pub(crate) fn fingerprint(&self) -> u128 {
-        self.fingerprint
+        *self.identity.get_or_init(|| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let plan = self.cells_plan.get().and_then(Option::as_ref);
+            plan.map(|(p, _)| &p.cells).hash(&mut h);
+            self.fingerprint ^ u128::from(h.finish())
+        })
     }
 
     /// Plan the template's dataflow cells from the reference instance's
@@ -747,15 +757,16 @@ impl HierTemplate {
                 name,
                 variable_meta,
                 children,
-                &evt,
                 comb_reloc,
                 use_4state,
             );
-            crate::ir::opt::dataflow::plan(&self.sorted, &inputs).map(|p| (p.cells, evt))
+            crate::ir::opt::dataflow::plan(&self.sorted, &inputs).map(|p| (p, evt))
         });
         if diag() {
             match &plan {
-                Some((c, _)) => eprintln!("[hier] {}: {} dataflow cells", self.name, c.len()),
+                Some((p, _)) => {
+                    eprintln!("[hier] {}: {} dataflow cells", self.name, p.cells.len())
+                }
                 None => eprintln!("[hier] {}: no dataflow cells", self.name),
             }
         }
@@ -1196,7 +1207,7 @@ fn plan_class(context: &Context, stmts: Vec<ProtoStatement>) -> Vec<Planned> {
     // An offset whose last writer is in `cur`.
     let mut token: Option<isize> = None;
     for (i, s) in stmts.into_iter().enumerate() {
-        let jit = context.backends.any_supports_stmt(&s);
+        let jit = context.compiler.takes(&s);
         let m = s.statement_mass();
         if !cur.is_empty() {
             let spanned = blocked[i] || fixed[i];
@@ -1264,15 +1275,7 @@ fn compile_classes(
         .filter(|p| p.1.jit)
         .map(|p| p.1.stmts.as_slice())
         .collect();
-    let artifacts = {
-        let ctx = CompileCtx {
-            config: &context.config,
-            use_4state: context.config.use_4state,
-            contains_compiled_block: false,
-            df_marks: None,
-        };
-        compile_chunks_parallel(&mut context.backends, &ctx, &to_compile)
-    };
+    let artifacts = context.compiler.groups(&to_compile);
     let mut artifacts = artifacts.into_iter();
     let mut out: Vec<Vec<SharedChunk>> = (0..classes).map(|_| Vec::new()).collect();
     let mut reads = Vec::new();
@@ -1512,8 +1515,6 @@ pub(crate) fn inject(
                                 comb_delta_bytes: comb_delta,
                                 input_offsets: adjust(&chunk.inputs),
                                 output_offsets: adjust(&chunk.outputs),
-                                ff_canonical_offsets: Vec::new(),
-                                stmt_deps: Arc::new(Vec::new()),
                                 original_stmts: Arc::new(originals),
                                 shared: true,
                                 hier: None,
@@ -1541,7 +1542,7 @@ fn template_cells(
     class_of: &[u32],
     order: &[u32],
 ) -> Option<Arc<crate::ir::hier_cells::HierCells>> {
-    let (plan_cells, event_written) = template.cells_plan.get()?.as_ref()?;
+    let (plan, event_written) = template.cells_plan.get()?.as_ref()?;
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     class_of.hash(&mut h);
@@ -1553,7 +1554,7 @@ fn template_cells(
     let cells = crate::ir::hier_cells::build(
         context,
         &template.sorted,
-        plan_cells,
+        plan,
         class_of,
         order,
         event_written,
@@ -1640,8 +1641,6 @@ fn emit_cells(
                 comb_delta_bytes: comb_delta,
                 input_offsets: adjust(&io[c as usize].0),
                 output_offsets: adjust(&io[c as usize].1),
-                ff_canonical_offsets: Vec::new(),
-                stmt_deps: Arc::new(Vec::new()),
                 original_stmts: Arc::new(Vec::new()),
                 shared: true,
                 hier: Some(crate::ir::statement::HierRef {

@@ -1,9 +1,7 @@
-//! Recognizing a chain of equality tests against one selector: `case` and the
-//! `if / else if` cascade it lowers to describe the same shape, and it is that
-//! shape which lets a backend swap the comparisons for an index — so the
-//! recognizer lives here rather than in either backend.
+//! Recognizing a chain of equality tests against one selector, the shape that
+//! lets the comparisons become an index.
 
-use crate::ir::{ProtoCaseStatement, ProtoExpression, ProtoIfStatement, ProtoStatement, Value};
+use crate::ir::{ProtoExpression, ProtoIfStatement, ProtoStatement, Value};
 
 pub struct EqChainArm<'a> {
     pub value: u64,
@@ -150,67 +148,6 @@ pub fn collect_eq_chain(start: &ProtoIfStatement, min_arms: usize) -> Option<EqC
         selector: selector?,
         arms,
         default,
-    })
-}
-
-/// Extract the constant selector values from a `case` arm condition — succeeds
-/// only for `sel == const` leaves OR-combined against ONE non-dynamic selector,
-/// so a range/casez/mixed-selector leaf rejects it (→ comparison cascade).
-fn extract_case_eq_values<'a>(
-    cond: &'a ProtoExpression,
-    selector: &mut Option<&'a ProtoExpression>,
-    out: &mut Vec<u64>,
-) -> bool {
-    if let ProtoExpression::Binary {
-        x,
-        op: veryl_analyzer::ir::Op::LogicOr,
-        y,
-        ..
-    } = cond
-    {
-        return extract_case_eq_values(x, selector, out)
-            && extract_case_eq_values(y, selector, out);
-    }
-    let Some((var_expr, const_val)) = extract_eq_const(cond) else {
-        return false;
-    };
-    if let ProtoExpression::Variable {
-        dynamic_select: Some(_),
-        ..
-    } = var_expr
-    {
-        return false;
-    }
-    match selector {
-        Some(sel) if !same_var_read(sel, var_expr) => return false,
-        Some(_) => {}
-        None => *selector = Some(var_expr),
-    }
-    out.push(const_val);
-    true
-}
-
-/// Reshape the flat arms of a `case` into an `EqChain` (one entry per matched
-/// value) so the chain consumers can be shared; `None` if not all eq-const.
-pub fn case_as_eq_chain(case: &ProtoCaseStatement) -> Option<EqChain<'_>> {
-    let mut selector: Option<&ProtoExpression> = None;
-    let mut arms: Vec<EqChainArm<'_>> = Vec::new();
-    for arm in &case.arms {
-        let mut values = Vec::new();
-        if !extract_case_eq_values(&arm.cond, &mut selector, &mut values) {
-            return None;
-        }
-        for value in values {
-            arms.push(EqChainArm {
-                value,
-                body: &arm.body,
-            });
-        }
-    }
-    Some(EqChain {
-        selector: selector?,
-        arms,
-        default: &case.default,
     })
 }
 

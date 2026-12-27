@@ -14,6 +14,8 @@ pub(super) struct Em<'a> {
     consts: HashMap<u64, Value>,
     ff: Value,
     pub(super) comb: Value,
+    /// What finds each input of a shared body.
+    pub(super) inputs: Vec<Value>,
     height: Vec<u32>,
     /// What was made since the current branch side began, forgotten when it
     /// ends: it does not dominate the join.
@@ -56,6 +58,7 @@ impl<'a> Em<'a> {
             consts: HashMap::default(),
             ff,
             comb,
+            inputs: Vec::new(),
             height: Vec::with_capacity(f.vals.len()),
             made: Vec::new(),
             made_consts: Vec::new(),
@@ -466,7 +469,11 @@ impl Em<'_> {
     }
 
     pub(super) fn base(&self, l: Loc) -> Value {
-        if l.ff { self.ff } else { self.comb }
+        match super::shared::input_of(l) {
+            Some(k) => self.inputs[k],
+            None if l.ff => self.ff,
+            None => self.comb,
+        }
     }
 
     pub(super) fn store(&mut self, l: Loc, v: V) {

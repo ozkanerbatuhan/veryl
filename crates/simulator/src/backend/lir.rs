@@ -6,7 +6,7 @@
 //! later one covers, are exact. A field write is an `Insert` into the value
 //! of its variable, so the writes of one variable fold into one store.
 
-mod build;
+pub(crate) mod build;
 mod cell;
 mod conv;
 mod emit;
@@ -14,31 +14,24 @@ pub mod eval;
 mod event;
 #[cfg(test)]
 mod event_tests;
+mod shared;
 #[cfg(test)]
 mod tests;
 
-pub use cell::{Body, cell};
+pub use cell::{Body, ClassCall, cell};
 pub use conv::convert;
 pub use emit::emit;
-pub use event::{Step, convert_code, convert_event, event, logs_nothing};
+pub use event::{Step, convert_code, convert_event, event, logs_nothing, shared_event};
+pub use shared::{Instance, Shared, input_at};
 
 use crate::HashMap;
 use crate::ir::{ProtoStatement, ProtoSystemFunctionCall};
 use eval::nw;
 use std::collections::BTreeMap;
 
-/// `VERYL_LIR=0` has the native backend take Cranelift's IR for everything.
+/// Whether what it is made into runs on this machine.
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::backend::native::enabled() && std::env::var("VERYL_LIR").as_deref() != Ok("0")
-    })
-}
-
-/// `VERYL_LIR_EVENT=0` keeps events off the LIR.
-pub fn events_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    enabled() && *ON.get_or_init(|| std::env::var("VERYL_LIR_EVENT").as_deref() != Ok("0"))
+    crate::backend::native::enabled()
 }
 
 /// Whether the conversion knows this kind of statement; it may still decline
@@ -223,7 +216,7 @@ pub struct Print {
     pub format: Box<str>,
     /// The values, each with its width and whether it is signed.
     pub args: Vec<(V, u32, bool)>,
-    /// The kind `veryl_aot_sysfn_print` takes.
+    /// The kind `event_print` takes.
     pub kind: u32,
 }
 

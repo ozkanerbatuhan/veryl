@@ -69,7 +69,7 @@ pub struct CombPipeline {
     pub fused_offsets: Vec<isize>,
     /// Non-trivial SCC count (debug/test-only diagnostic; 0 in release).
     pub nontrivial_comb_scc: usize,
-    /// The comb half of the AOT-C localize info: also a pure function of
+    /// The comb half of `LocalizeInfo`: also a pure function of
     /// `pre_jit_stmts` (see `dead_var_dce::localize_comb_ranges`).
     pub localize_comb_ranges: Vec<(isize, usize, isize)>,
     /// Every comb offset `pre_jit_stmts` touches, kept so a hit does not

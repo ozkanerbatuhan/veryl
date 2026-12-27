@@ -3,12 +3,18 @@
 use super::wir::*;
 use crate::{HashMap, HashSet};
 
+thread_local! {
+    /// The blocks the last `eval` ran, in order.
+    static RUNS: std::cell::RefCell<Vec<Block>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Runs `f` as its machine code would, on memory itself.
 ///
 /// # Safety
 /// Every address `f` makes from `args` must be good for what it does there,
 /// and every callee must be a function of the words it is given.
 pub unsafe fn eval(f: &Func, args: [u64; 4]) -> Option<u64> {
+    RUNS.take();
     let mut v: HashMap<Value, u64> = HashMap::default();
     let mut slots: Vec<Vec<u64>> = f
         .slots
@@ -18,6 +24,7 @@ pub unsafe fn eval(f: &Func, args: [u64; 4]) -> Option<u64> {
     v.extend(f.params(f.entry()).iter().copied().zip(args));
     let mut b = f.entry();
     'block: loop {
+        RUNS.with_borrow_mut(|r| r.push(b));
         for &i in f.insts(b) {
             let at = |x: &Value| v[x];
             let sx = |x: u64, t: Ty| ((x << (64 - t.bits())) as i64) >> (64 - t.bits());
@@ -264,6 +271,7 @@ mod checked {
 ))]
 fn machine_code_keeps_the_meaning() {
     use super::here::{TARGETS, calls};
+    use super::runs::{Runs, made_up};
     use super::{Abi, generate_for};
     use crate::backend::code_memory::place;
     const WORDS: usize = 12;
@@ -285,7 +293,7 @@ fn machine_code_keeps_the_meaning() {
         seed ^= seed << 17;
         (seed >> 32) as usize % n
     };
-    for round in 0..1500 {
+    for round in 0..1500u64 {
         let mut f = Func::default();
         f.data = (0..64).map(|_| rand(256) as u8).collect();
         let entry = f.new_block();
@@ -514,16 +522,20 @@ fn machine_code_keeps_the_meaning() {
             )
         }
         .unwrap();
+        let ran = RUNS.take();
         for (check, callee, enter) in &hosts {
             let (t, mut f) = (check.target, f.clone());
             for &c in &callees {
-                let named = Op::Symbol(Symbol::Gate(0));
+                let named = Op::Symbol(Symbol::Given(0));
                 let known = Op::Const(callee.as_ptr() as u64);
                 f.set(c, if round % 2 == 0 { named } else { known });
             }
-            for abi in [Abi::Outer, Abi::Cell] {
-                let code = generate_for(f.clone(), abi, t).expect("compiles");
-                let (code, _keep) = place(&code, &[callee.as_ptr() as u64]).unwrap();
+            let made_up = made_up(&f, round);
+            for (k, abi) in [Abi::Outer, Abi::Cell].into_iter().enumerate() {
+                let runs = [Runs::Unknown, Runs::Known(&made_up), Runs::Count];
+                let runs = runs[(round as usize / 2 + k) % 3];
+                let made = generate_for(f.clone(), abi, runs, t).expect("compiles");
+                let (code, _keep) = place(&made, &[callee.as_ptr() as u64]).unwrap();
                 let run = if abi == Abi::Cell {
                     enter.as_ptr()
                 } else {
@@ -536,6 +548,11 @@ fn machine_code_keeps_the_meaning() {
                 let g = unsafe { check.call(run, args) };
                 assert_eq!(w, g, "round {round} {t:?}\n{f}");
                 assert!(want == got, "round {round} {t:?}\n{f}");
+                if let Some(counters) = &made.counters {
+                    let mut n = counters.read();
+                    ran.iter().for_each(|b| n[b.0 as usize] -= 1);
+                    assert!(n.iter().all(|&n| n == 0), "round {round} {t:?}\n{f}");
+                }
             }
         }
     }

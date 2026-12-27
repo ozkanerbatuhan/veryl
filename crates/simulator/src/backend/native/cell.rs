@@ -18,7 +18,8 @@ pub fn dispatcher(table: &[FuncPtr], t: &Target) -> Option<Vec<u8>> {
     }
 }
 
-/// Calls the cell in its fifth argument with the first four.
+/// Calls the cell in its fifth argument with the first four, the rest of its
+/// dirty word being in memory.
 pub fn caller(t: &Target) -> Vec<u8> {
     match t.isa {
         Isa::X64 => x64::calls::caller(t),
@@ -42,7 +43,8 @@ pub const FF_AT: i32 = 24;
 pub const COMB_AT: i32 = 32;
 pub const BLOCK: i32 = 40;
 
-/// Where the block holds the function's `n`th parameter.
+/// Where the block holds the function's `n`th parameter, the bits still to
+/// run being the fifth.
 pub fn param_at(n: usize) -> i32 {
-    [FF_AT, COMB_AT, LOG_AT, DIRTY_AT][n]
+    [FF_AT, COMB_AT, LOG_AT, DIRTY_AT, REST][n]
 }

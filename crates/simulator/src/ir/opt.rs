@@ -5,6 +5,8 @@
 //! API without inline `#[cfg]` branches at every site.
 
 #[cfg(not(target_family = "wasm"))]
+pub(crate) mod cell_swap;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod comb_fusion;
 pub(crate) mod cone_order;
 pub(crate) mod dataflow;
@@ -16,12 +18,10 @@ pub(crate) mod event_gate;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod field_unfuse;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) mod lane_vector;
-#[cfg(not(target_family = "wasm"))]
-pub(crate) mod load_cache_lookahead;
-#[cfg(not(target_family = "wasm"))]
 pub(crate) mod multi_write_analysis;
 pub(crate) mod owners;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod regroup;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod version_split;
 
@@ -53,21 +53,10 @@ pub(crate) mod comb_fusion {
         false
     }
     pub fn force_disable() {}
-    pub fn sel_enabled() -> bool {
-        false
-    }
-    pub(crate) fn adopt_field_defs(
-        _n_sel: Option<usize>,
-        _n_base: Option<usize>,
-        _retired_frac: f64,
-    ) -> bool {
-        false
-    }
     pub fn inline_single_readers(
         stmts: Vec<ProtoStatement>,
         _events: &HashMap<Event, Vec<ProtoStatement>>,
         _externals_extra: &HashSet<VarOffset>,
-        _sel: bool,
     ) -> (Vec<ProtoStatement>, Vec<isize>) {
         (stmts, Vec::new())
     }
@@ -94,12 +83,6 @@ pub(crate) mod field_unfuse {
         false
     }
     pub fn force_disable() {}
-    pub fn inline_fields() -> bool {
-        false
-    }
-    pub fn explain_offsets() -> &'static [isize] {
-        &[]
-    }
     pub fn event_census_digest(_events: &HashMap<Event, Vec<ProtoStatement>>) -> u128 {
         0
     }
@@ -126,9 +109,6 @@ pub(crate) mod dead_var_dce {
     pub fn force_disable() {}
     pub fn census_digest(_slices: &[&[ProtoStatement]]) -> u64 {
         0
-    }
-    pub fn collect_dead_offsets(_slices: &[&[ProtoStatement]]) -> HashSet<VarOffset> {
-        HashSet::default()
     }
     pub fn collect_dead_closure(
         _slices: &[&[ProtoStatement]],

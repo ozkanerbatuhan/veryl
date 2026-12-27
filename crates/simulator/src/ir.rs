@@ -31,7 +31,6 @@ pub use context::{Context, Conv};
 pub use declaration::ProtoDeclaration;
 pub use derived_clock::{DerivedClock, DerivedClockSchedule, DerivedReset, EdgeCandidate};
 pub use event::Event;
-pub(crate) use expression::RangedRead;
 pub use expression::{
     Expression, ExpressionContext, ProtoDynamicBitSelect, ProtoExpression, index_may_exceed,
     out_of_range_read,
@@ -44,17 +43,17 @@ pub use opt::comb_fusion::force_disable as force_disable_comb_fusion;
 pub use opt::dead_var_dce::force_disable as force_disable_dead_var_dce;
 pub use opt::field_unfuse::force_disable as force_disable_field_unfuse;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use statement::flat_stmts;
-pub(crate) use statement::{AOT_SYSFN_FINISH, extend_to_i64, for_bound_reached, take_aot_finish};
+pub(crate) use statement::expand_gated_unless;
 pub use statement::{
     CompiledBatchStmt, CompiledBlockStatement, CompiledStmt, ComponentArg,
     ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoCaseArm, ProtoCaseStatement,
     ProtoComponentArg, ProtoComponentRef, ProtoForBound, ProtoForRange, ProtoForStatement,
     ProtoHierEvents, ProtoIfStatement, ProtoRuntimeArgOp, ProtoStatement, ProtoStatementBlock,
     ProtoStatements, ProtoSystemFunctionCall, RetWidthCheck, RuntimeArgOp, RuntimeForBound,
-    RuntimeForRange, Statement, SystemFunctionCall, TbMethodKind, format_assert_message,
-    format_output, parse_hex_content, patch_stmt_log_buf, veryl_aot_sysfn_print,
+    RuntimeForRange, Statement, SystemFunctionCall, TbMethodKind, event_print,
+    format_assert_message, format_output, parse_hex_content, patch_stmt_log_buf,
 };
+pub(crate) use statement::{PRINT_FINISH, extend_to_i64, for_bound_reached};
 pub use string_type_utils::{ProtoText, Text};
 pub use variable::{
     ModuleVariableMeta, ModuleVariables, VarOffset, Variable, VariableElement, VariableMeta,
@@ -65,15 +64,15 @@ pub use veryl_analyzer::ir::{Op, Type, VarId, VarPath};
 pub use veryl_analyzer::value::Value;
 pub use write_log::{WriteLogBuffer, ff_commit_from_log, ff_commit_from_log_marking};
 
-use crate::backend::CompiledWhole;
-use crate::residency;
+use crate::backend::CompiledEvent;
 use crate::sim_status::SimStatus;
 use crate::simulator::SimProfile;
 use crate::simulator_error::SimulatorError;
 use crate::{HashMap, HashSet};
 use std::env;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use veryl_analyzer::ir as air;
@@ -96,12 +95,8 @@ pub struct Ir {
     /// See `Module::tb_events`.
     pub tb_events: HashMap<StrId, Event>,
     pub event_statements: HashMap<Event, Vec<Statement>>,
-    /// See `Module::event_gates`.
-    pub event_gates: HashMap<Event, opt::event_gate::RtEventGates>,
-    /// See `Module::event_jit_marked`.
-    pub(crate) event_jit_marked: HashSet<Event>,
-    /// See `Module::event_jit_ff_marked`.
-    pub(crate) event_jit_ff_marked: HashSet<Event>,
+    /// See `Module::marking_events`.
+    pub(crate) marking_events: HashSet<Event>,
     /// Unified comb statements: all port connections, child comb, and internal
     /// comb combined into a single dependency-sorted list.
     pub comb_statements: comb_code::CombStatements,
@@ -153,25 +148,18 @@ pub struct Ir {
     pub(crate) dataflow_dirty: std::cell::RefCell<Vec<u64>>,
     /// Whether the dirty words record everything that moved since the last
     /// dataflow settle.  Cleared when they cannot: a settle on the regular
-    /// path, `dataflow_mark_all`, a switch from the Cranelift cells to the
-    /// `.so` or back from the whole-settle entry, a CHECK mismatch.  The next
+    /// path, `dataflow_mark_all`, new cells, a CHECK mismatch.  The next
     /// dataflow settle then runs every cell.
     pub(crate) dataflow_live: std::cell::Cell<bool>,
-    /// Whether the last dataflow settle ran the `.so` cells (else Cranelift).
-    pub(crate) dataflow_on_aot: std::cell::Cell<bool>,
-    /// Latched `dataflow_ready`: compiled cells never go away once there.
-    dataflow_ready_latch: std::cell::Cell<bool>,
-    /// Per-cell dispatch or the whole-settle entry, settle by settle.
-    pub(crate) dataflow_mode: DataflowMode,
-    /// Bits of the cells dirty at every settle.
-    pub(crate) dataflow_always_mask: std::cell::OnceCell<Vec<u64>>,
-    /// The whole-settle entry is running the settles, so nothing reads the
-    /// cells' bits: events and commits skip their marks.
-    pub(crate) dataflow_unmarked: std::cell::Cell<bool>,
-    /// An event wrote or a commit ran since the last settle, which makes the
-    /// whole-settle entry run.  Set in either mode, so the mode probe sees
-    /// the settles that entry would skip.
-    pub(crate) dataflow_any: std::cell::Cell<bool>,
+    /// Notes what the settles would run, for better cells.
+    #[cfg(not(target_family = "wasm"))]
+    dataflow_record: std::cell::RefCell<Option<opt::regroup::Recorder>>,
+    /// New cells being made from what the recorder saw.
+    #[cfg(not(target_family = "wasm"))]
+    dataflow_next: opt::cell_swap::Stage,
+    /// The same record of each template's cells.
+    #[cfg(not(target_family = "wasm"))]
+    hier_records: std::cell::RefCell<Vec<hier_cells::Record>>,
     /// Compare every Nth dataflow settle against a full rerun (0: never);
     /// from `VERYL_DATAFLOW_CHECK`.
     pub(crate) dataflow_check: std::cell::Cell<u64>,
@@ -184,12 +172,6 @@ pub struct Ir {
     pub(crate) reference: Option<reference::Reference>,
     /// See `Config::validate_stride`.
     pub validate_stride: u64,
-    /// Per-event whole-event dispatch handles.  When the current
-    /// event's `try_dispatch` succeeds, `step()` invokes it instead of
-    /// the per-stmt Cranelift dispatch.  Built in `ProtoModule::conv`
-    /// when `Config::aot_c_event` is set and the emitter covered every
-    /// event stmt.
-    pub whole_events: HashMap<Event, Arc<dyn CompiledWhole>>,
     /// User-defined component instances (`$comp::<name>`), fired by
     /// the simulator around event evaluation.
     pub external_components: Vec<ExternalComponentInst>,
@@ -217,8 +199,10 @@ pub struct Ir {
     pub event_access: HashMap<Event, Option<module::EventAccess>>,
     /// See `Module::gate_state_base`.
     pub gate_state_base: u32,
-    /// See `Module::event_gate_flags`.
-    pub event_gate_flags: Vec<u32>,
+    /// See `Module::event_gates`.
+    pub event_gates: HashMap<Event, (u32, u32)>,
+    /// Whether there are any.
+    pub(crate) gated: bool,
     /// See `Module::settle_info`.
     pub(crate) settle_info: crate::tb_dirty::SettleInfoCache,
     /// `declared_reset_polarity` by storage address, gathered in one walk of
@@ -227,19 +211,6 @@ pub struct Ir {
     /// See `Module::fused_comb_offsets` (diagnostic; consumed by the
     /// dual-run checker to skip storage the fusion pass retired).
     pub fused_comb_offsets: Vec<isize>,
-    /// A failed compile leaves the cell empty forever, so the fallback is
-    /// taken every cycle; the residency table (a mutex) must be touched once.
-    dataflow_fallback_recorded: AtomicBool,
-    pub(crate) whole_event_fallback_recorded: AtomicBool,
-    /// `[ran, fell_back]` dispatch tallies.  The `*_fallback_recorded` flags
-    /// above latch on the FIRST fallback and so cannot say how much of a run
-    /// was affected; these can.  Published to `residency` on drop.
-    /// Dataflow settles run by the `.so` and by the Cranelift cells.
-    pub(crate) dataflow_dispatch: [AtomicU64; 2],
-    pub(crate) whole_event_dispatch: [AtomicU64; 2],
-    /// Event gate skips on the per-statement path.  `Ir` is not `Sync` and
-    /// the gates run on the simulator's own thread, so this needs no atomic.
-    pub(crate) event_gate_skips: std::cell::Cell<u64>,
 }
 
 /// A built component library on disk and the type name to look up in it.
@@ -254,26 +225,6 @@ pub(crate) struct Snapshot {
     pub(crate) ff: Vec<u8>,
     pub(crate) comb: Vec<u8>,
     pub(crate) log: reference::LogMark,
-}
-
-/// Publishes the dispatch tallies once, at the end of the Ir's life, so the
-/// hot path stays a relaxed atomic increment on a local field.
-impl Drop for Ir {
-    fn drop(&mut self) {
-        for (kind, c) in [
-            ("dataflow", &self.dataflow_dispatch),
-            ("whole_event", &self.whole_event_dispatch),
-        ] {
-            let (ran, fell_back) = (c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed));
-            // Formatting the name reads a thread-local table, which panics on a
-            // thread that never imported it — and a panic here during unwinding
-            // aborts.  Most drops have nothing to publish, so ask first.
-            if ran == 0 && fell_back == 0 {
-                continue;
-            }
-            residency::record_dispatch(kind, &self.name.to_string(), ran, fell_back);
-        }
-    }
 }
 
 impl Ir {
@@ -304,9 +255,7 @@ impl Ir {
             tb_variables: module.tb_variables,
             tb_events: module.tb_events,
             event_statements: module.event_statements,
-            event_gates: module.event_gates,
-            event_jit_marked: module.event_jit_marked,
-            event_jit_ff_marked: module.event_jit_ff_marked,
+            marking_events: module.marking_events,
             comb_statements: module.comb_statements,
             required_comb_passes: module.required_comb_passes,
             write_log_buffer: {
@@ -336,12 +285,21 @@ impl Ir {
                     .map_or(0, |d| d.layout.words)
             ]),
             dataflow_live: std::cell::Cell::new(false),
-            dataflow_on_aot: std::cell::Cell::new(false),
-            dataflow_ready_latch: std::cell::Cell::new(false),
-            dataflow_mode: DataflowMode::default(),
-            dataflow_always_mask: std::cell::OnceCell::new(),
-            dataflow_unmarked: std::cell::Cell::new(false),
-            dataflow_any: std::cell::Cell::new(false),
+            #[cfg(not(target_family = "wasm"))]
+            dataflow_record: std::cell::RefCell::new(
+                module
+                    .dataflow
+                    .as_ref()
+                    .and_then(|d| d.root_set())
+                    .and_then(|rt| {
+                        let to = rt.plan.regroup.clone()?;
+                        Some(opt::regroup::Recorder::new(to, vec![(0, 0)], &rt.localized))
+                    }),
+            ),
+            #[cfg(not(target_family = "wasm"))]
+            dataflow_next: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            hier_records: Default::default(),
             dataflow_check: std::cell::Cell::new(if config.validate {
                 config.validate_stride.max(1)
             } else {
@@ -355,7 +313,6 @@ impl Ir {
             hier_runs: Vec::new(),
             reference: module.reference,
             validate_stride: config.validate_stride,
-            whole_events: module.whole_events,
             external_components: module.external_components,
             seed: config.seed,
             component_libraries: config.component_libraries.clone(),
@@ -367,19 +324,16 @@ impl Ir {
             event_comb_writes: module.event_comb_writes,
             event_access: module.event_access,
             gate_state_base: module.gate_state_base,
-            event_gate_flags: module.event_gate_flags,
+            gated: !module.event_gates.is_empty(),
+            event_gates: module.event_gates,
             settle_info: module.settle_info,
             declared_reset_polarities: Default::default(),
-            dataflow_fallback_recorded: Default::default(),
-            whole_event_fallback_recorded: Default::default(),
-            dataflow_dispatch: [AtomicU64::new(0), AtomicU64::new(0)],
-            whole_event_dispatch: [AtomicU64::new(0), AtomicU64::new(0)],
-            event_gate_skips: std::cell::Cell::new(0),
         };
         // Bake the WriteLogBuffer's heap-stable address into every
         // JIT-dispatched Compiled/CompiledBatch so emitted code can perform
         // inline log pushes without a TLS lookup.
         ir.install_write_log_ptr();
+        ir.run_every_gate();
         if let Some(space) = ir.dataflow.clone() {
             let base = ir.dataflow_dirty.borrow_mut().as_mut_ptr();
             ir.write_log_buffer.df_dirty = base;
@@ -412,6 +366,11 @@ impl Ir {
                 collect_hier_runs(s, &mut runs);
             }
             ir.hier_runs = runs;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let records = hier_cells::records(&ir.hier_runs, &space.layout);
+                ir.hier_records = records.into();
+            }
         }
         ir.backend_diag();
         if env::var("VERYL_DUMP_VARMAP").ok().as_deref() == Some("1") {
@@ -532,8 +491,6 @@ impl Ir {
 
     /// `VERYL_BACKEND_DIAG=1`: report per-event/comb jit vs interpreter counts
     /// and whether a dataflow comb / whole-event backend is dispatched.
-    /// Chunking is identical for `cc` and `cranelift` (only dispatch differs),
-    /// so a `cc` run also describes Cranelift's interp fallback. Read-only.
     fn backend_diag(&self) {
         if env::var("VERYL_BACKEND_DIAG").as_deref() != Ok("1") {
             return;
@@ -614,9 +571,10 @@ impl Ir {
                 Statement::TbMethodCall { .. } => "TbMethodCall".to_string(),
                 Statement::Break => "Break".to_string(),
                 Statement::Compiled(_) | Statement::CompiledBatch(_) => "Compiled".to_string(),
+                Statement::Event(_) => "Event".to_string(),
             }
         }
-        let report = |label: &str, stmts: &[Statement], tag: &str, accel: bool| {
+        let report = |label: &str, stmts: &[Statement]| {
             let (mut jit, mut interp) = (0usize, 0usize);
             for s in stmts {
                 if s.is_compiled() {
@@ -625,10 +583,7 @@ impl Ir {
                     interp += 1;
                 }
             }
-            eprintln!(
-                "  {label}: total={} jit={jit} interp={interp}  {tag}={accel}",
-                stmts.len()
-            );
+            eprintln!("  {label}: total={} jit={jit} interp={interp}", stmts.len());
             for s in stmts {
                 if !s.is_compiled() && !matches!(s, Statement::Break) {
                     eprintln!("      interp: {}", classify(s));
@@ -636,21 +591,25 @@ impl Ir {
             }
         };
         eprintln!("=== BackendDiag for {} ===", self.name);
+        eprintln!("  dataflow={}", self.dataflow.is_some());
         match self.comb_statements.built() {
-            Some(stmts) => report("comb", stmts, "dataflow", self.dataflow.is_some()),
-            None => eprintln!("  comb: chunks not compiled yet  dataflow=true"),
+            Some(stmts) => report("comb", stmts),
+            None => eprintln!("  comb: chunks not compiled yet"),
         }
         let mut events: Vec<_> = self.event_statements.iter().collect();
         events.sort_by_key(|(e, _)| format!("{e:?}"));
         for (event, stmts) in events {
-            report(
-                &format!("event {event:?}"),
-                stmts,
-                "whole",
-                self.whole_events.contains_key(event),
-            );
+            report(&format!("event {event:?}"), stmts);
         }
         eprintln!("==========================");
+    }
+
+    /// The one function that is all of `event`, if there is one.
+    pub(crate) fn event_code(&self, event: &Event) -> Option<&Arc<dyn CompiledEvent>> {
+        match self.event_statements.get(event)?.as_slice() {
+            [Statement::Event(x)] => Some(&x.code),
+            _ => None,
+        }
     }
 
     /// Walk every event/comb statement tree and overwrite the placeholder
@@ -722,9 +681,33 @@ impl Ir {
             profile.settle_comb_count += 1;
         }
         #[cfg(not(target_family = "wasm"))]
+        if let Some(r) = &mut *self.dataflow_record.borrow_mut() {
+            r.settling(|to| {
+                // The root cells come first.
+                let root = self.dataflow.as_ref().and_then(|d| d.root_set());
+                if self.dataflow_live.get() {
+                    let words = root.map_or(0, |rt| rt.plan.words());
+                    to.extend_from_slice(&self.dataflow_dirty.borrow()[..words]);
+                }
+            });
+        }
+        #[cfg(not(target_family = "wasm"))]
+        for r in &mut *self.hier_records.borrow_mut() {
+            let known = self.dataflow_live.get();
+            r.settling(known.then(|| self.dataflow_dirty.borrow()).as_deref());
+        }
+        #[cfg(not(target_family = "wasm"))]
         let settled = self.settle_dataflow(status);
         #[cfg(target_family = "wasm")]
         let settled = false;
+        #[cfg(not(target_family = "wasm"))]
+        if settled && let Some(r) = &mut *self.dataflow_record.borrow_mut() {
+            r.settled(&self.comb_values, &self.ff_values);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        for r in &mut *self.hier_records.borrow_mut() {
+            r.settled(&self.comb_values, &self.ff_values);
+        }
         if !settled {
             self.seed_hier_partitions();
             let before = self
@@ -743,6 +726,78 @@ impl Ir {
         // A dataflow settle leaves chunk-local bytes stale on purpose.
         if self.hier_shared_blocks > 0 && !settled && crate::ir::hier_cells::check_enabled() {
             self.check_hier_cells(mask_cache);
+        }
+    }
+
+    /// Other cells for the run, when some are ready; starts making them when
+    /// it is time to.
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    pub(crate) fn new_cells(&mut self) -> Option<opt::cell_swap::Swap> {
+        use opt::cell_swap::{Making, Stage};
+        match &mut self.dataflow_next {
+            Stage::Looking => {}
+            Stage::Making(making) if !making.done() => return None,
+            Stage::Counting(c) if c.settles != 0 => {
+                c.settles -= 1;
+                return None;
+            }
+            next => {
+                return match std::mem::take(next) {
+                    Stage::Making(making) => making.take(),
+                    Stage::Counting(c) => {
+                        if let Some(making) = Making::lay_out(c.counted) {
+                            self.dataflow_next = Stage::Making(making);
+                        }
+                        Some(*c.back)
+                    }
+                    Stage::Looking => None,
+                };
+            }
+        }
+        let record = self.dataflow_record.get_mut().as_mut()?;
+        let (samples, settles) = record.take_due()?;
+        let making = Making::count(opt::cell_swap::Request {
+            space: self.dataflow.clone()?,
+            events: self
+                .event_statements
+                .iter()
+                .flat_map(|(e, stmts)| {
+                    stmts.iter().enumerate().filter_map(|(i, s)| match s {
+                        Statement::Event(x) => Some((e.clone(), i, x.code.clone())),
+                        _ => None,
+                    })
+                })
+                .collect(),
+            samples,
+            settles,
+        })?;
+        self.dataflow_next = Stage::Making(making);
+        None
+    }
+
+    /// Goes on with the cells and events of `swap`; the next settle runs
+    /// every cell.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn take_cells(&mut self, swap: opt::cell_swap::Swap) {
+        for (e, i, code) in swap.events {
+            if let Some(Statement::Event(x)) =
+                self.event_statements.get_mut(&e).and_then(|s| s.get_mut(i))
+            {
+                x.code = code;
+            }
+        }
+        let dirty = self.dataflow_dirty.get_mut();
+        *dirty = vec![0; swap.space.layout.words];
+        self.write_log_buffer.df_dirty = dirty.as_mut_ptr();
+        self.dataflow_live.set(false);
+        if let Some(r) = self.dataflow_record.get_mut() {
+            r.regrouped(swap.recorder);
+        }
+        self.dataflow = Some(swap.space);
+        self.run_every_gate();
+        if let Some(counting) = swap.counting {
+            self.dataflow_next = opt::cell_swap::Stage::Counting(counting);
         }
     }
 
@@ -947,98 +1002,6 @@ impl Ir {
         let Some(df) = space.root_set() else {
             return false;
         };
-        // The `.so` once every set's lands, the Cranelift cells until then.
-        // Both run the same plans on the same dirty words.
-        let root_aot = df.cell.get();
-        let others = &space.sets[1..];
-        let on_aot = root_aot.is_some() && others.iter().all(|s| s.cell.get().is_some());
-        let on_jit = !on_aot && space.sets.iter().all(|s| s.jit.is_some());
-        if !on_aot && !on_jit {
-            self.dataflow_live.set(false);
-            return false;
-        }
-        if on_aot {
-            self.dataflow_dispatch[0].fetch_add(1, Ordering::Relaxed);
-        } else if !df.jit_only {
-            self.dataflow_dispatch[1].fetch_add(1, Ordering::Relaxed);
-            if !self
-                .dataflow_fallback_recorded
-                .swap(true, Ordering::Relaxed)
-            {
-                residency::record_fallback("dataflow", &self.name.to_string());
-            }
-        }
-        // The Cranelift cells keep no boundary shadow, so on the switch to the
-        // `.so` every shadow is stale: a cell whose new value happens to equal
-        // it would mark nothing.  Running every cell once refreshes them all.
-        if self.dataflow_on_aot.replace(on_aot) != on_aot {
-            self.dataflow_live.set(false);
-        }
-        let has_coarse = on_aot
-            && root_aot.is_some_and(|m| m.coarse_func.is_some())
-            && others
-                .iter()
-                .all(|s| s.cell.get().is_some_and(|m| m.coarse_func.is_some()));
-        // With no `.so` coming, the whole settle is the chunked one.
-        let (coarse, probing) = if has_coarse || df.jit_only {
-            let call_cost = match on_aot {
-                true => DataflowMode::CALL_COST,
-                false => DataflowMode::JIT_CALL_COST,
-            };
-            self.dataflow_mode.next(call_cost, || {
-                space
-                    .sets
-                    .iter()
-                    .flat_map(|s| s.plan.cell_weight.iter())
-                    .map(|&w| w as usize)
-                    .sum()
-            })
-        } else {
-            (false, false)
-        };
-        // Under the whole-settle entry no event or commit needs to mark;
-        // the Cranelift events find no dirty words to mark in.
-        if self.dataflow_unmarked.replace(coarse) != coarse {
-            let buf =
-                (&*self.write_log_buffer) as *const _ as *mut crate::ir::write_log::WriteLogBuffer;
-            // SAFETY: the buffer is heap-stable and nothing else holds it
-            // between dispatches.
-            unsafe {
-                (*buf).df_dirty = if !coarse {
-                    self.dataflow_dirty.borrow_mut().as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                };
-            }
-        }
-        // The whole-settle entry leaves the cells' boundary shadows behind,
-        // so back on the cells every one of them runs once.
-        if self.dataflow_mode.was_coarse.replace(coarse) && !coarse {
-            self.dataflow_live.set(false);
-        }
-        let jit_whole = coarse
-            && !on_aot
-            && space
-                .sets
-                .iter()
-                .all(|s| s.jit.as_ref().is_some_and(|j| j.whole(&s.plan).is_some()));
-        if coarse && !on_aot && !jit_whole {
-            return false;
-        }
-        // Something moved and nobody watches: just run every cell.
-        if jit_whole
-            && self.dataflow_check.get() == 0
-            && !crate::ir::opt::dataflow::diag()
-            && self.dataflow_any.replace(false)
-        {
-            self.dataflow_live.set(true);
-            let mut dirty = self.dataflow_dirty.borrow_mut();
-            for (_, p, set) in layout.set_partitions() {
-                self.run_whole(&space.sets[set as usize], p);
-                dirty[p.cell_words()].fill(0);
-            }
-            return true;
-        }
         static LANDED: std::sync::Once = std::sync::Once::new();
         LANDED.call_once(|| {
             if crate::ir::opt::dataflow::diag() {
@@ -1094,83 +1057,18 @@ impl Ir {
         } else {
             None
         };
-        let count_jit = probing && !on_aot;
-        // Through the log argument, which the per-cell entries leave unused.
-        let mut counts = [0u64; 2];
-        // A settle the whole-settle entry would skip costs the same in either
-        // mode, so the probe counts neither it nor its work.
-        let mut idle = false;
-        if on_aot || jit_whole || count_jit {
-            let always = self.dataflow_always_mask.get_or_init(|| {
-                let mut v = vec![0u64; layout.words];
-                for &k in &layout.always_run {
-                    v[k as usize / 64] |= 1u64 << (k % 64);
-                }
-                v
-            });
-            let any = self.dataflow_any.replace(false);
-            idle = !any
-                && layout.set_partitions().all(|(_, p, _)| {
-                    let words = p.cell_words();
-                    dirty[words.clone()]
-                        .iter()
-                        .zip(&always[words])
-                        .all(|(&d, &a)| d & !a == 0)
-                });
-        }
-        let whole = coarse && !idle;
-        if on_aot {
+        {
+            use crate::backend::jit::runtime::call_cell;
             if self.has_hier_templates {
                 crate::ir::hier_cells::set_active(&self.hier_runs);
-                // The whole-settle entry runs with no marks to go by.
-                crate::ir::hier_cells::FORCE_ALL.with(|f| f.set(whole));
             }
-            for (_, p, set) in layout.set_partitions() {
-                let m = match set {
-                    0 => root_aot,
-                    set => space.sets[set as usize].cell.get(),
-                };
-                let Some(m) = m else {
-                    continue;
-                };
-                // SAFETY: the dataflow entry has the `FuncPtr` ABI, reading
-                // and writing this partition's storage; `ff_delta` carries
-                // its dirty words, which it clears as it runs.
-                unsafe {
-                    let ff = ff_ptr.add(p.ff_base as usize);
-                    let comb = comb_ptr.add(p.comb_base as usize);
-                    let bits = dirty.as_mut_ptr().add(p.word_base as usize) as isize;
-                    match m.coarse_func {
-                        Some(f) if whole => {
-                            f(ff, comb, log_ptr, bits);
-                            dirty[p.cell_words()].fill(0);
-                        }
-                        _ => match m.counted.filter(|_| probing) {
-                            Some(f) => f(ff, comb, counts.as_mut_ptr().cast(), bits),
-                            None => (m.func)(ff, comb, log_ptr, bits),
-                        },
-                    }
-                }
-            }
-            if self.has_hier_templates {
-                crate::ir::hier_cells::FORCE_ALL.with(|f| f.set(false));
-            }
-        } else {
-            use crate::backend::cranelift::runtime::call_cell;
             for (pi, p, set) in layout.set_partitions() {
                 let rt = &space.sets[set as usize];
-                let Some(j) = rt.jit.as_ref() else {
-                    continue;
-                };
+                let j = &rt.jit;
                 let ff = unsafe { ff_ptr.add(p.ff_base as usize) };
                 let comb = unsafe { comb_ptr.add(p.comb_base as usize) };
                 let bits = unsafe { dirty.as_mut_ptr().add(p.word_base as usize) };
-                if whole {
-                    self.run_whole(rt, p);
-                    dirty[p.cell_words()].fill(0);
-                    continue;
-                }
-                if let Some(d) = j.dispatch.filter(|_| !count_jit) {
+                if let Some(d) = j.dispatch {
                     // SAFETY: as for the cells it calls.
                     unsafe { d(ff, comb, log_ptr, bits as isize) };
                     continue;
@@ -1187,10 +1085,6 @@ impl Ir {
                             }
                             *bits.add(w) = b & (b - 1);
                             let k = w * 64 + b.trailing_zeros() as usize;
-                            if count_jit {
-                                counts[0] += rt.plan.cell_weight[k] as u64;
-                                counts[1] += 1;
-                            }
                             match j.funcs[k] {
                                 Some(f) => {
                                     let own = call_cell(f, ff, comb, log_ptr, bits as isize);
@@ -1203,11 +1097,10 @@ impl Ir {
                 }
             }
         }
-        let counted = on_aot && probing && root_aot.is_some_and(|m| m.counted.is_some());
-        if (counted || count_jit) && !idle {
-            self.dataflow_mode.record(counts[0], counts[1]);
-        }
         drop(dirty);
+        if self.gated {
+            self.turn_gates();
+        }
         if let Some(t0) = t0 {
             NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let n = N.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1220,37 +1113,17 @@ impl Ir {
                 );
             }
         }
-        // The buffer now holds the reference values, which the `.so` cells'
-        // boundary shadows have not seen.
+        // The buffer now holds the reference values, which the cells' boundary
+        // shadows have not seen.
         if let Some((pre, pre_ff, bits)) = pre
             && self.check_dataflow(df, &pre, &pre_ff, &bits) != 0
         {
-            self.dataflow_live.set(false);
+            self.dataflow_mark_all();
         }
         true
     }
 
-    /// Every cell of `rt` once on the storage of `p`, marking nothing.
-    #[cfg(not(target_family = "wasm"))]
-    fn run_whole(
-        &self,
-        rt: &crate::ir::opt::dataflow::DataflowRt,
-        p: &crate::ir::opt::dataflow::Partition,
-    ) {
-        let funcs = rt.jit.as_ref().and_then(|j| j.whole(&rt.plan));
-        let log = (&*self.write_log_buffer as *const _ as *const u8) as *mut u8;
-        for f in funcs.unwrap_or_default() {
-            // SAFETY: the cells' statements, on the storage they are planned
-            // for; they log nothing.
-            unsafe {
-                let ff = self.ff_values.as_ptr().add(p.ff_base as usize);
-                let comb = self.comb_values.as_ptr().add(p.comb_base as usize);
-                f(ff, comb, log, 0);
-            }
-        }
-    }
-
-    /// A cell Cranelift could not compile: its statements through the
+    /// A cell that did not compile: its statements through the
     /// interpreter, with the boundary watch the compiled cells carry.
     ///
     /// # Safety
@@ -1458,7 +1331,43 @@ impl Ir {
         }
     }
 
-    /// Run every cell on the next dataflow settle.
+    /// The gates nothing marked since they ran.
+    #[cfg(test)]
+    pub(crate) fn idle_gates(&self) -> usize {
+        let Some(df) = &self.dataflow else { return 0 };
+        let at = df.layout.gates;
+        let dirty = self.dataflow_dirty.borrow();
+        let set = |g: u32| {
+            (dirty[(at.first + g / 64) as usize] | dirty[(at.first + at.words + g / 64) as usize])
+                >> (g % 64)
+                & 1
+                != 0
+        };
+        let gates = self.event_gates.values().flat_map(|r| r.0..r.1);
+        gates.filter(|&g| !set(g)).count()
+    }
+
+    /// Has the gates see what is marked so far.  Kept out of the settle and the
+    /// commit, which most designs run without gates.
+    #[inline(never)]
+    pub(crate) fn turn_gates(&self) {
+        if let Some(df) = &self.dataflow {
+            df.layout.gates.turn(&mut self.dataflow_dirty.borrow_mut());
+        }
+    }
+
+    /// Has every event gate run what it covers at the next fire.
+    pub(crate) fn run_every_gate(&self) {
+        if self.gated
+            && let Some(df) = &self.dataflow
+        {
+            df.layout
+                .gates
+                .set_all(&mut self.dataflow_dirty.borrow_mut());
+        }
+    }
+
+    /// Run every cell on the next dataflow settle, and every event gate.
     #[track_caller]
     pub(crate) fn dataflow_mark_all(&self) {
         if self.dataflow.is_some() && crate::ir::opt::dataflow::diag() {
@@ -1480,6 +1389,7 @@ impl Ir {
             }
         }
         self.dataflow_live.set(false);
+        self.run_every_gate();
     }
 
     /// The marks `dataflow_mark_ptr` would set for `len` bytes at `ptr`,
@@ -1530,31 +1440,6 @@ impl Ir {
             self.dataflow_mark_ff(p - ff, p - ff + len);
         } else {
             self.dataflow_mark_all();
-        }
-    }
-
-    /// Whether settles currently run through the dataflow module.
-    pub(crate) fn dataflow_ready(&self) -> bool {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            if self.dataflow_ready_latch.get() {
-                return true;
-            }
-            // Template instances read their marks at every settle.
-            let ready = self.dataflow.as_ref().is_some_and(|d| {
-                let Some(root) = d.root_set() else {
-                    return true;
-                };
-                let others = &d.sets[1..];
-                (root.cell.get().is_some() && others.iter().all(|s| s.cell.get().is_some()))
-                    || (root.jit.is_some() && others.iter().all(|s| s.jit.is_some()))
-            });
-            self.dataflow_ready_latch.set(ready);
-            ready
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            false
         }
     }
 
@@ -1720,6 +1605,7 @@ pub fn dispatch_stmt_fast(s: &Statement, mask_cache: &mut MaskCache, status: &mu
                 f(ff, comb, c.log_buf, ff_delta);
             }
         },
+        Statement::Event(c) => c.run(status),
         _ => {
             s.eval_step(mask_cache, status);
         }
@@ -1814,8 +1700,6 @@ pub struct Config {
     /// Whether that fallback is SYNCHRONOUS.  Default false = asynchronous.
     pub abstract_reset_sync: bool,
     pub use_jit: bool,
-    pub dump_cranelift: bool,
-    pub dump_asm: bool,
     /// Force all always_ff variables to FF (disable is_ff refinement).
     pub disable_ff_opt: bool,
     /// Settle a comb list that has no one-pass order in as many passes as it
@@ -1825,30 +1709,13 @@ pub struct Config {
     /// `VERYL_ALLOW_MULTI_PASS=1` or `=0` overrides it, including where no
     /// flag reaches.
     pub allow_multi_pass: bool,
-    /// `cc` backend: emit the dataflow comb settle as C, compile externally,
-    /// and dispatch the `.so` instead of the Cranelift loop (which still
-    /// covers modules the settle declines, so keep `use_jit` true).  Default
-    /// false; `--backend cc` enables it.
-    pub aot_c: bool,
-    /// `cc` backend event path: also emit the per-event FF-next + write-log.
-    /// Requires `aot_c`.
-    pub aot_c_event: bool,
-    /// Compile the `.so` on a background thread and hot-swap from Cranelift
-    /// once ready, hiding the cold compile latency.  Requires `aot_c`; forced
-    /// off under `validate`, which checks the code from the first cycle.
-    pub aot_c_async: bool,
     /// Check the compiled code against the interpreter: every settle and every
     /// event runs through both on the same state, and the first difference
-    /// panics.  Implies a synchronous compile.
+    /// panics.
     pub validate: bool,
     /// Check only every Nth settle and event under `validate`; 0 or 1 checks
     /// them all.
     pub validate_stride: u64,
-    /// Minimum module statement count (comb + event) before `cc` is attempted;
-    /// below it the module stays on per-chunk Cranelift.  Default 0 (no floor)
-    /// now that the compile pool caps concurrency; set `VERYL_AOT_C_MIN_STMTS=N`
-    /// to restore a floor.
-    pub aot_c_min_stmts: usize,
     /// Cache a converted DUT and relocate it into later builds in the same
     /// `BuildSession`. Different sessions never share these caches. Default
     /// off; `apply_env` enables it for the CLI unless explicitly disabled.
@@ -1876,46 +1743,15 @@ impl Config {
         self.hier_templates.is_some() || !self.shared_modules.is_empty()
     }
 
-    /// Run on Cranelift alone, for a host where AOT-C modules cannot load.
-    pub fn fall_back_to_cranelift(&mut self) {
-        self.use_jit = true;
-        self.aot_c = false;
-        self.aot_c_event = false;
-        self.aot_c_async = false;
-    }
-
     /// Apply environment-variable overrides on top of an existing config.
     pub fn apply_env(&mut self) {
-        if env::var("VERYL_DUMP_ASM").ok().as_deref() == Some("1") {
-            self.dump_asm = true;
-        }
-        if env::var("VERYL_DUMP_CRANELIFT").ok().as_deref() == Some("1") {
-            self.dump_cranelift = true;
-        }
-        // AOT-C ("cc" backend) env overrides.  The CLI `--backend` is the
-        // primary control; these let callers force a sub-feature on/off (e.g.
-        // bisect a divergence, or disable async for a deterministic profile)
-        // without a flag.  `=1` enables, `=0` disables; anything else leaves
-        // the value untouched.
+        // `=1` enables, `=0` disables; anything else leaves the value
+        // untouched.
         let env_bool = |k: &str| match env::var(k).ok().as_deref() {
             Some("1") => Some(true),
             Some("0") => Some(false),
             _ => None,
         };
-        if let Some(v) = env_bool("VERYL_AOT_C") {
-            self.aot_c = v;
-        }
-        if let Some(v) = env_bool("VERYL_AOT_C_EVENT") {
-            self.aot_c_event = v;
-        }
-        if let Some(v) = env_bool("VERYL_AOT_C_ASYNC") {
-            self.aot_c_async = v;
-        }
-        if let Ok(n) = env::var("VERYL_AOT_C_MIN_STMTS")
-            && let Ok(n) = n.parse::<usize>()
-        {
-            self.aot_c_min_stmts = n;
-        }
         if let Some(v) = env_bool("VERYL_ALLOW_MULTI_PASS") {
             self.allow_multi_pass = v;
         }
@@ -1933,13 +1769,11 @@ impl Config {
     }
 }
 
-// `cc_available()` has moved to `crate::backend::aot_c`.
-
 impl Config {
     pub fn all() -> Vec<Config> {
         let mut ret = vec![];
 
-        // `use_jit = true` is meaningful only when the Cranelift backend
+        // `use_jit = true` is meaningful only when the native backend
         // is built in; wasm has no chunk backend, so dropping the `true`
         // arm is purely an optimization (Config::default() already sets
         // use_jit = false).
@@ -1961,26 +1795,6 @@ impl Config {
                     });
                 }
             }
-        }
-
-        // `cc` backend variant: 2-state only, Cranelift fallback for uncovered
-        // stmts (use_jit stays true).  Sync compile — async's swap point varies
-        // with timing, but tests must dual-check cc deterministically vs the
-        // golden output.  Gated on cc_available so cc-less hosts still run.
-        // Only the default FF optimization: every cc variant pays a C compile,
-        // which dominates the suite, and `disable_ff_opt` is already covered
-        // on the interpreter and Cranelift.
-        #[cfg(not(target_family = "wasm"))]
-        if crate::backend::aot_c::cc_available() {
-            ret.push(Config {
-                use_4state: false,
-                use_jit: true,
-                aot_c: true,
-                aot_c_event: true,
-                aot_c_async: false,
-                validate: true,
-                ..Default::default()
-            });
         }
 
         ret
@@ -2034,89 +1848,6 @@ pub(crate) fn for_each_reader(
         }
         for &c in readers {
             f(c);
-        }
-    }
-}
-
-/// Chooses between a dataflow comb's per-cell and whole-settle entries.
-/// Which pays depends on how many cells a settle dirties, which only a run
-/// shows, so a probe window at the start of each period counts the per-cell
-/// entry's work.  Counting rather than timing keeps the choice the same on
-/// any machine.  A choice that holds doubles the next period, so a design
-/// that keeps its character stops paying for probes.
-#[derive(Default)]
-pub(crate) struct DataflowMode {
-    settles: std::cell::Cell<u64>,
-    /// `log2` of the current period, past `MIN_PERIOD_LOG2`.
-    backoff: std::cell::Cell<u32>,
-    decided: std::cell::Cell<bool>,
-    coarse: std::cell::Cell<bool>,
-    pub(crate) was_coarse: std::cell::Cell<bool>,
-    counted: [std::cell::Cell<u64>; 3],
-}
-
-impl DataflowMode {
-    const PROBE: u64 = 1024;
-    const MIN_PERIOD_LOG2: u32 = 18;
-    const MAX_PERIOD_LOG2: u32 = 26;
-
-    /// The whole-settle entry wins when the statements of the cells a settle
-    /// leaves idle cost less than the calls.  Calibrated on forced runs of
-    /// both entries: on every reference CPU core and GPU design measured, any
-    /// call cost from 17 to 40 picks the entry that ran fewer instructions.
-    const CALL_COST: f64 = crate::ir::opt::dataflow::CELL_CALL_COST as f64;
-
-    /// The same for cells compiled in-process, whose calls pass their marks
-    /// in registers. Calibrated the same way, by cycles: any cost from 8 to
-    /// 16 picks the faster entry.
-    const JIT_CALL_COST: f64 = 12.0;
-
-    /// This settle's mode, and whether it is a probe.
-    fn next(&self, call_cost: f64, stmts: impl FnOnce() -> usize) -> (bool, bool) {
-        let i = self.settles.get();
-        let period = 1u64 << (Self::MIN_PERIOD_LOG2 + self.backoff.get());
-        self.settles.set(if i + 1 == period { 0 } else { i + 1 });
-        // The first settle of a period may rerun every cell (back from the
-        // whole-settle entry, or as the `.so` lands), which says nothing
-        // about the design.
-        if i <= Self::PROBE {
-            return (false, i > 0);
-        }
-        if i == Self::PROBE + 1 {
-            let [s, c, n] = self.counted.each_ref().map(|x| x.get());
-            let fine = (s as f64 + call_cost * c as f64) / n.max(1) as f64;
-            let whole = stmts() as f64;
-            let held = self.decided.replace(true) && (whole < fine) == self.coarse.get();
-            self.backoff.set(if held {
-                (self.backoff.get() + 1).min(Self::MAX_PERIOD_LOG2 - Self::MIN_PERIOD_LOG2)
-            } else {
-                0
-            });
-            self.coarse.set(whole < fine);
-            if crate::ir::opt::dataflow::diag() {
-                eprintln!(
-                    "[dataflow] mode: cells {fine:.0} ({:.0} stmts, {:.1} calls), whole {whole:.0} -> {}",
-                    s as f64 / n.max(1) as f64,
-                    c as f64 / n.max(1) as f64,
-                    if whole < fine { "whole" } else { "cells" }
-                );
-            }
-            for x in &self.counted {
-                x.set(0);
-            }
-        }
-        (self.coarse.get(), false)
-    }
-
-    /// Start a new period, whose probe window runs the per-cell entry.
-    #[cfg(test)]
-    pub(crate) fn restart_period(&self) {
-        self.settles.set(0);
-    }
-
-    fn record(&self, stmts: u64, calls: u64) {
-        for (x, v) in self.counted.iter().zip([stmts, calls, 1]) {
-            x.set(x.get() + v);
         }
     }
 }

@@ -1,6 +1,6 @@
 use crate::HashMap;
 use crate::HashSet;
-use crate::backend::ChunkArtifact;
+use crate::backend::{ChunkArtifact, CompiledEvent};
 use crate::ir::big_array::BigArrayFold;
 use crate::ir::context::{Context, Conv};
 use crate::ir::expression::{
@@ -33,9 +33,6 @@ use veryl_analyzer::ir::{ControlFlow, FunctionCall, QueueOp, VarId};
 use veryl_analyzer::value::{MaskCache, Value as AnalyzerValue, byte_value_to_string_lossy};
 use veryl_parser::resource_table::StrId;
 use veryl_parser::token_range::TokenRange;
-
-/// Per-statement dependency: (input offsets, output offsets).
-pub type StmtDep = (Vec<VarOffset>, Vec<VarOffset>);
 
 /// The analyzer folds a const array to one value per element, which has no
 /// single-width expression form -- every array destination copies it
@@ -166,6 +163,8 @@ pub(crate) fn array_literal_element_exprs(
 pub enum ProtoStatementBlock {
     Interpreted(Vec<ProtoStatement>),
     Compiled(Arc<ChunkArtifact>),
+    /// A run of an event's statements, or all of them.
+    Event(Arc<dyn CompiledEvent>),
 }
 
 #[derive(Clone)]
@@ -180,45 +179,38 @@ impl ProtoStatements {
         comb_len: usize,
         use_4state: bool,
     ) -> Vec<Statement> {
-        blocks_to_statements(&self.0, ff_ptr, ff_len, comb_ptr, comb_len, use_4state)
-    }
-}
-
-/// Lower a run of blocks, so a caller that cuts an event at gate boundaries
-/// can lower the pieces apart.
-pub(crate) fn blocks_to_statements(
-    blocks: &[ProtoStatementBlock],
-    ff_ptr: *mut u8,
-    ff_len: usize,
-    comb_ptr: *mut u8,
-    comb_len: usize,
-    use_4state: bool,
-) -> Vec<Statement> {
-    let mut result = Vec::new();
-    for block in blocks {
-        match block {
-            ProtoStatementBlock::Interpreted(proto) => {
-                for s in proto {
-                    result.push(unsafe {
-                        s.apply_values_ptr(ff_ptr, ff_len, comb_ptr, comb_len, use_4state)
-                    });
+        let mut result = Vec::new();
+        for block in &self.0 {
+            match block {
+                ProtoStatementBlock::Interpreted(proto) => {
+                    for s in proto {
+                        result.push(unsafe {
+                            s.apply_values_ptr(ff_ptr, ff_len, comb_ptr, comb_len, use_4state)
+                        });
+                    }
                 }
-            }
-            ProtoStatementBlock::Compiled(artifact) => {
-                // log_buf populated by `Ir::install_write_log_ptr` after
-                // WriteLogBuffer allocation; null until then.
-                result.push(Statement::Compiled(CompiledStmt {
-                    artifact: Arc::clone(artifact),
+                ProtoStatementBlock::Compiled(artifact) => {
+                    // log_buf populated by `Ir::install_write_log_ptr` after
+                    // WriteLogBuffer allocation; null until then.
+                    result.push(Statement::Compiled(CompiledStmt {
+                        artifact: Arc::clone(artifact),
+                        ff: ff_ptr as *const u8,
+                        comb: comb_ptr as *const u8,
+                        log_buf: std::ptr::null_mut(),
+                        ff_delta: 0,
+                        outputs: None,
+                    }));
+                }
+                ProtoStatementBlock::Event(code) => result.push(Statement::Event(EventStmt {
+                    code: Arc::clone(code),
                     ff: ff_ptr as *const u8,
-                    comb: comb_ptr as *const u8,
+                    comb: comb_ptr,
                     log_buf: std::ptr::null_mut(),
-                    ff_delta: 0,
-                    outputs: None,
-                }));
+                })),
             }
         }
+        result
     }
-    result
 }
 
 #[derive(Clone, Debug, Hash)]
@@ -600,6 +592,8 @@ pub enum Statement {
     Compiled(CompiledStmt),
     /// Consecutive `Compiled` chunks sharing the same `artifact`.
     CompiledBatch(CompiledBatchStmt),
+    /// A run of an event's statements, or all of them, as native code.
+    Event(EventStmt),
     /// One class of a hierarchy template instance, run through its cells.
     HierClass(Box<crate::ir::hier_cells::HierClassRun>),
     SequentialBlock(Vec<Statement>),
@@ -626,6 +620,23 @@ pub struct CompiledStmt {
 }
 
 #[derive(Clone)]
+pub struct EventStmt {
+    pub code: Arc<dyn CompiledEvent>,
+    pub ff: *const u8,
+    pub comb: *mut u8,
+    pub log_buf: *mut u8,
+}
+
+impl EventStmt {
+    pub fn run(&self, status: &mut SimStatus) {
+        self.code.run(self.ff, self.comb, self.log_buf);
+        if take_finish() {
+            status.record_finish();
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct CompiledBatchStmt {
     pub artifact: Arc<ChunkArtifact>,
     pub log_buf: *mut u8,
@@ -646,6 +657,9 @@ pub fn patch_stmt_log_buf(s: &mut Statement, log_buf: *mut u8) {
             c.log_buf = log_buf;
         }
         Statement::CompiledBatch(c) => {
+            c.log_buf = log_buf;
+        }
+        Statement::Event(c) => {
             c.log_buf = log_buf;
         }
         Statement::HierClass(c) => {
@@ -694,7 +708,10 @@ unsafe impl Send for SystemFunctionCall {}
 
 impl Statement {
     pub fn is_compiled(&self) -> bool {
-        matches!(self, Statement::Compiled(_) | Statement::CompiledBatch(_))
+        matches!(
+            self,
+            Statement::Compiled(_) | Statement::CompiledBatch(_) | Statement::Event(_)
+        )
     }
 
     pub fn eval_step(&self, mask_cache: &mut MaskCache, status: &mut SimStatus) -> ControlFlow {
@@ -795,6 +812,10 @@ impl Statement {
                 }
                 ControlFlow::Continue
             },
+            Statement::Event(c) => {
+                c.run(status);
+                ControlFlow::Continue
+            }
             Statement::HierClass(c) => unsafe {
                 c.run();
                 ControlFlow::Continue
@@ -828,6 +849,7 @@ impl Statement {
             }
             Statement::Compiled(_)
             | Statement::CompiledBatch(_)
+            | Statement::Event(_)
             | Statement::HierClass(_)
             | Statement::Break => {}
             Statement::SequentialBlock(body) => {
@@ -878,6 +900,7 @@ pub(crate) fn make_ff_stores_direct(stmts: &mut [Statement]) {
             // the JIT path, so none reach here.
             Statement::Compiled(_)
             | Statement::CompiledBatch(_)
+            | Statement::Event(_)
             | Statement::HierClass(_)
             | Statement::SystemFunctionCall(_)
             | Statement::Break
@@ -1080,36 +1103,35 @@ pub fn format_output(format_str: &str, values: &[AnalyzerValue]) -> String {
     }
 }
 
-/// The `newline` code of [`veryl_aot_sysfn_print`] that stands for `$finish`.
-pub(crate) const AOT_SYSFN_FINISH: u32 = 2;
+/// The `newline` code of [`event_print`] that stands for `$finish`.
+pub(crate) const PRINT_FINISH: u32 = 2;
 
 thread_local! {
-    /// A `$finish` an AOT-C event ran, for the simulator to record once the
+    /// A `$finish` compiled event code ran, for the simulator to record once the
     /// event returns: the compiled code has no `SimStatus` to set.
-    static AOT_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether an AOT-C event ran `$finish` since the last call.
-pub(crate) fn take_aot_finish() -> bool {
-    AOT_FINISH.with(|f| f.replace(false))
+/// Whether event code ran `$finish` since the last call.
+fn take_finish() -> bool {
+    FINISH.with(|f| f.replace(false))
 }
 
-/// Callback invoked by AOT-C event `.so` code for `$display` / `$write`.
+/// Callback event code makes for `$display` / `$write`.
 /// Mirrors `SystemFunctionCall::{Display,Write}::eval_step` so emitted output is
 /// byte-identical and flows through the same thread-local `output_buffer` (which
 /// prevents interleaving across parallel tests).  `fmt`/`fmt_len` carry the Veryl
 /// format-string bytes; `widths` carries `n` packed argument widths and `vals`
 /// their payloads, `ceil(width / 64)` words per argument, least significant
 /// first; `newline` is 1 for `$display`,
-/// 0 for `$write`, and [`AOT_SYSFN_FINISH`] for an event's `$finish`, which
-/// takes no format.  The pointer is handed to the `.so` via `veryl_set_sysfn_cb`
-/// in `compile_source`.
+/// 0 for `$write`, and [`PRINT_FINISH`] for an event's `$finish`, which
+/// takes no format.
 ///
 /// # Safety
 /// `fmt` must point to `fmt_len` readable bytes (or be null with `fmt_len` 0),
 /// `widths` to `n` readable elements and `vals` to the words they describe (or
 /// both null with `n` 0).  Emitted code always satisfies this.
-pub unsafe extern "C" fn veryl_aot_sysfn_print(
+pub unsafe extern "C" fn event_print(
     fmt: *const u8,
     fmt_len: usize,
     vals: *const u64,
@@ -1117,9 +1139,9 @@ pub unsafe extern "C" fn veryl_aot_sysfn_print(
     n: usize,
     newline: u32,
 ) {
-    if newline == AOT_SYSFN_FINISH {
+    if newline == PRINT_FINISH {
         if !output_buffer::muted() {
-            AOT_FINISH.with(|f| f.set(true));
+            FINISH.with(|f| f.set(true));
         }
         return;
     }
@@ -1136,7 +1158,7 @@ pub unsafe extern "C" fn veryl_aot_sysfn_print(
         (0..n)
             .map(|i| {
                 // `widths[i]` packs the bit width (low 16 bits) with the
-                // signedness flag (bit 16); see `emit_event_print`.  Signedness
+                // signedness flag (bit 16); see `lir::event`.  Signedness
                 // changes %d/%s output, so it must match the interpreter's
                 // eval() value.
                 let packed = unsafe { *widths.add(i) } as usize;
@@ -1401,13 +1423,6 @@ pub struct CompiledBlockStatement {
     pub comb_delta_bytes: isize,
     pub input_offsets: Vec<VarOffset>,
     pub output_offsets: Vec<VarOffset>,
-    /// Canonical offsets for FF variables written by this block.
-    pub ff_canonical_offsets: Vec<isize>,
-    /// Per-statement (inputs, outputs) from the pre-JIT originals.
-    /// `analyze_dependency` uses this for fine-grained DAG analysis to
-    /// avoid false combinational loops from coarse lumping.  Shared for the
-    /// same reason as `original_stmts`: it is one entry per original statement.
-    pub stmt_deps: Arc<Vec<StmtDep>>,
     /// Pre-JIT originals, expanded by `analyze_dependency` when a
     /// CompiledBlock causes a false cycle.  Shared: a cached subtree that
     /// relocates by a zero delta hands the same list to every test rather than
@@ -1486,10 +1501,10 @@ impl CompiledBlockStatement {
     }
 }
 
-// `stmt_deps` and `original_stmts` are excluded from `Debug` and `Hash`: both are
+// `original_stmts` is excluded from `Debug` and `Hash`: it is
 // derived deterministically from the compiled statements, and `artifact`'s
 // `content_fp` (a fingerprint of exactly those statements — see
-// `try_compile_chunk`) already identifies them. Excluding them keeps the
+// `Compiler::chunk`) already identifies them. Excluding them keeps the
 // `Hash`-derived chunk / comb-list fingerprints from redundantly deep-walking
 // the pre-JIT originals nested in every block, which dominated the per-test key
 // cost. Sound because a matching `content_fp` implies matching `original_stmts`.
@@ -1503,8 +1518,6 @@ impl std::fmt::Debug for CompiledBlockStatement {
             comb_delta_bytes,
             input_offsets,
             output_offsets,
-            ff_canonical_offsets,
-            stmt_deps: _,
             original_stmts: _,
             shared,
             hier,
@@ -1522,7 +1535,6 @@ impl std::fmt::Debug for CompiledBlockStatement {
             .field("comb_delta_bytes", comb_delta_bytes)
             .field("input_offsets", input_offsets)
             .field("output_offsets", output_offsets)
-            .field("ff_canonical_offsets", ff_canonical_offsets)
             .finish_non_exhaustive()
     }
 }
@@ -1535,8 +1547,6 @@ impl std::hash::Hash for CompiledBlockStatement {
             comb_delta_bytes,
             input_offsets,
             output_offsets,
-            ff_canonical_offsets,
-            stmt_deps: _,
             original_stmts: _,
             shared,
             hier,
@@ -1554,7 +1564,6 @@ impl std::hash::Hash for CompiledBlockStatement {
         comb_delta_bytes.hash(state);
         input_offsets.hash(state);
         output_offsets.hash(state);
-        ff_canonical_offsets.hash(state);
     }
 }
 
@@ -1816,6 +1825,15 @@ pub(crate) fn expand_gated(
     stmts: &mut Vec<ProtoStatement>,
     gates: &mut [crate::ir::opt::event_gate::EventGate],
 ) {
+    expand_gated_unless(stmts, gates, |_| false);
+}
+
+/// `expand_gated` for the nodes that `keep` does not want whole.
+pub(crate) fn expand_gated_unless(
+    stmts: &mut Vec<ProtoStatement>,
+    gates: &mut [crate::ir::opt::event_gate::EventGate],
+    mut keep: impl FnMut(&ProtoHierEvents) -> bool,
+) {
     if !stmts
         .iter()
         .any(|s| matches!(s, ProtoStatement::HierEvents(_)))
@@ -1827,7 +1845,7 @@ pub(crate) fn expand_gated(
     for s in taken {
         at.push(stmts.len());
         match s {
-            ProtoStatement::HierEvents(h) => stmts.extend(h.expand()),
+            ProtoStatement::HierEvents(h) if !keep(&h) => stmts.extend(h.expand()),
             other => stmts.push(other),
         }
     }
@@ -2042,8 +2060,7 @@ impl ProtoStatement {
                 ProtoSystemFunctionCall::Finish => {}
             },
             ProtoStatement::CompiledBlock(_) => {
-                // CompiledBlocks use ff_delta_bytes/comb_delta_bytes at runtime.
-                // Their original_stmts should be adjusted separately if needed.
+                debug_assert!(false, "a statement moves before anything compiles it");
             }
             ProtoStatement::For(x) => {
                 x.var_offset = x.var_offset.adjust(ff_delta, comb_delta);
@@ -2460,30 +2477,14 @@ impl ProtoStatement {
                 // Including FF offsets creates false CombinationalLoop errors
                 // in analyze_dependency (e.g., hazard_unit stall → pipeline FF
                 // → hazard_unit input appears as a comb cycle).
-                if !x.stmt_deps.is_empty() {
-                    // Use fine-grained per-statement deps if available
-                    for (ins, outs) in x.stmt_deps.iter() {
-                        for &off in ins {
-                            if !off.is_ff() {
-                                inputs.push(VarOffset::Comb(off.raw()));
-                            }
-                        }
-                        for &off in outs {
-                            if !off.is_ff() {
-                                outputs.push(VarOffset::Comb(off.raw()));
-                            }
-                        }
+                for &off in &x.input_offsets {
+                    if !off.is_ff() {
+                        inputs.push(VarOffset::Comb(off.raw()));
                     }
-                } else {
-                    for &off in &x.input_offsets {
-                        if !off.is_ff() {
-                            inputs.push(VarOffset::Comb(off.raw()));
-                        }
-                    }
-                    for &off in &x.output_offsets {
-                        if !off.is_ff() {
-                            outputs.push(VarOffset::Comb(off.raw()));
-                        }
+                }
+                for &off in &x.output_offsets {
+                    if !off.is_ff() {
+                        outputs.push(VarOffset::Comb(off.raw()));
                     }
                 }
             }
@@ -2605,19 +2606,9 @@ impl ProtoStatement {
                 ProtoSystemFunctionCall::Finish => {}
             },
             ProtoStatement::CompiledBlock(x) => {
-                if !x.stmt_deps.is_empty() {
-                    for (ins, _) in x.stmt_deps.iter() {
-                        for &off in ins {
-                            if !off.is_ff() {
-                                out.push((VarOffset::Comb(off.raw()), None));
-                            }
-                        }
-                    }
-                } else {
-                    for &off in &x.input_offsets {
-                        if !off.is_ff() {
-                            out.push((VarOffset::Comb(off.raw()), None));
-                        }
+                for &off in &x.input_offsets {
+                    if !off.is_ff() {
+                        out.push((VarOffset::Comb(off.raw()), None));
                     }
                 }
             }
@@ -2804,15 +2795,6 @@ impl ProtoStatement {
                 } else if !x.original_stmts.is_empty() {
                     for s in x.original_stmts.iter() {
                         s.gather_variable_offsets_expanded(fold, inputs, outputs);
-                    }
-                } else if !x.stmt_deps.is_empty() {
-                    for (ins, outs) in x.stmt_deps.iter() {
-                        for &off in ins {
-                            inputs.push(fold.canon(off));
-                        }
-                        for &off in outs {
-                            outputs.push(fold.canon(off));
-                        }
                     }
                 } else {
                     for &off in &x.input_offsets {
@@ -3042,74 +3024,6 @@ impl ProtoStatement {
                 unreachable!("template events are expanded by expand_hier_events")
             }
         }
-    }
-
-    /// Returns the set of canonical (current) FF byte offsets written by this statement.
-    pub fn gather_ff_canonical_offsets(&self) -> HashSet<isize> {
-        let mut result = HashSet::default();
-        match self {
-            ProtoStatement::Assign(x) => {
-                if x.dst.is_ff() {
-                    result.insert(x.dst_ff_current_offset);
-                }
-            }
-            ProtoStatement::AssignDynamic(x) => {
-                if x.dst_base.is_ff() {
-                    // Emit only base + last canonical offset to represent the
-                    // array.  Per-element expansion caused O(N) blowup for
-                    // large arrays.
-                    result.insert(x.dst_ff_current_base_offset);
-                    if x.dst_num_elements > 1 {
-                        let last = x.dst_ff_current_base_offset
-                            + x.dst_stride * (x.dst_num_elements as isize - 1);
-                        result.insert(last);
-                    }
-                }
-            }
-            ProtoStatement::If(x) => {
-                for s in &x.true_side {
-                    result.extend(s.gather_ff_canonical_offsets());
-                }
-                for s in &x.false_side {
-                    result.extend(s.gather_ff_canonical_offsets());
-                }
-            }
-            ProtoStatement::Case(x) => {
-                for arm in &x.arms {
-                    for s in &arm.body {
-                        result.extend(s.gather_ff_canonical_offsets());
-                    }
-                }
-                for s in &x.default {
-                    result.extend(s.gather_ff_canonical_offsets());
-                }
-            }
-            ProtoStatement::For(x) => {
-                for s in &x.body {
-                    result.extend(s.gather_ff_canonical_offsets());
-                }
-            }
-            ProtoStatement::SystemFunctionCall(_) => {}
-            ProtoStatement::CompiledBlock(x) => {
-                for off in &x.ff_canonical_offsets {
-                    result.insert(*off);
-                }
-            }
-            ProtoStatement::SequentialBlock(body) => {
-                for s in body {
-                    result.extend(s.gather_ff_canonical_offsets());
-                }
-            }
-            ProtoStatement::TbMethodCall { .. } => {}
-            ProtoStatement::Break => {}
-            &ProtoStatement::HierAssign(_) => {
-                unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
-            }
-            &ProtoStatement::HierEvents(_) => {
-                unreachable!("template events are expanded by expand_hier_events")
-            }
-        }
-        result
     }
 
     /// # Safety
@@ -3986,8 +3900,7 @@ pub struct ProtoAssignStatement {
     pub rhs_select: Option<(usize, usize)>,
     pub expr: ProtoExpression,
     /// Canonical (current) byte offset for FF variables.
-    /// Used by append_ff_next_copies to compute the next offset and
-    /// by gather_ff_canonical_offsets for dependency analysis.
+    /// Used by append_ff_next_copies to compute the next offset.
     pub dst_ff_current_offset: isize,
     /// A COMBINATIONAL write that lands in FF storage: store it directly
     /// into the current slot and push no write-log entry.
@@ -4066,22 +3979,6 @@ impl std::hash::Hash for ProtoAssignStatement {
 }
 
 impl ProtoAssignStatement {
-    /// The RHS width a store's sign extension must actually reach, or `None`
-    /// when it cannot be observed: `Value::assign` clips to `[end..beg]`, so a
-    /// static field no wider than the RHS discards every extended bit.
-    /// Runtime-indexed destinations are reported as visible regardless.
-    pub fn visible_store_sign_extend(&self) -> Option<usize> {
-        if self.rhs_select.is_some() {
-            return None;
-        }
-        let from_width = self.expr.store_sign_extend_from(self.dst_width)?;
-        let landed = match self.select {
-            Some((beg, end)) if self.dynamic_select.is_none() => beg.saturating_sub(end) + 1,
-            _ => self.dst_width,
-        };
-        (landed > from_width).then_some(from_width)
-    }
-
     /// # Safety
     /// `ff_values_ptr` and `comb_values_ptr` must point to valid buffers.
     pub unsafe fn apply_values_ptr(
@@ -5595,7 +5492,7 @@ fn append_ff_next_copies(
 /// The analyzer leaves an all-bit fill (`'0`/`'1`/`'x`/`'z`) unsized
 /// (`width` 0) and lets the assignment context resolve it; the interpret
 /// path fills it lazily at `assign`/`trunc` time.  The JIT backends
-/// (Cranelift / AOT-C) materialize the value eagerly, so an unsized
+/// (native code) materialize the value eagerly, so an unsized
 /// sentinel would be filled to width 0 — all zeros — silently dropping the
 /// value (e.g. `f.a = '1` reads back 0).
 ///

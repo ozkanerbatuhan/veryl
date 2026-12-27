@@ -48,14 +48,15 @@ pub fn alone(code: &[u8], set: impl Fn(&mut [u8], u64)) -> Option<memmap2::Mmap>
     Some(buffer)
 }
 
-/// Makes `code` executable with the addresses it names; `gates` are those of
-/// its gates' state.
-pub fn place(code: &Code, gates: &[u64]) -> Option<(*const u8, Option<memmap2::Mmap>)> {
+/// Makes `code` executable with the addresses it names, `given` those the
+/// program does not know.
+pub fn place(code: &Code, given: &[u64]) -> Option<(*const u8, Option<memmap2::Mmap>)> {
     publish_with(&code.bytes, |bytes, at| {
         for &(o, s) in &code.symbols {
             let to = match s {
-                Symbol::Gate(n) => gates[n as usize],
+                Symbol::Given(n) => given[n as usize],
                 Symbol::Data(n) => at + (code.data + n) as u64,
+                Symbol::Counters => code.counters.as_ref().expect("it counts").address(),
                 _ => address(s),
             };
             set_address(bytes, o as usize, to);
@@ -65,7 +66,7 @@ pub fn place(code: &Code, gates: &[u64]) -> Option<(*const u8, Option<memmap2::M
 
 /// Where a function or static of the program is.
 pub fn address(s: Symbol) -> u64 {
-    use crate::backend::cranelift::{runtime, statement::dirty_sink};
+    use crate::backend::jit::runtime::dirty_sink;
     use crate::backend::lir::eval;
     let at = match s {
         Symbol::Udiv => eval::udiv64 as *const (),
@@ -74,11 +75,11 @@ pub fn address(s: Symbol) -> u64 {
         Symbol::Srem => eval::srem64 as *const (),
         Symbol::Pow => eval::pow64 as *const (),
         Symbol::WideMul => crate::wide_ops::wide_mul as *const (),
-        Symbol::GateEnter => runtime::gate_enter as *const (),
-        Symbol::GateExit => runtime::gate_exit as *const (),
-        Symbol::Print => crate::ir::veryl_aot_sysfn_print as *const (),
+        Symbol::Print => crate::ir::event_print as *const (),
         Symbol::DirtySink => dirty_sink() as *const (),
-        Symbol::Gate(_) | Symbol::Data(_) => unreachable!("not the program's"),
+        Symbol::HierRun => crate::ir::hier_cells::hier_run as *const (),
+        Symbol::HierRunBatch => crate::ir::hier_cells::hier_run_batch as *const (),
+        Symbol::Given(_) | Symbol::Data(_) | Symbol::Counters => unreachable!("not the program's"),
     };
     at as u64
 }
@@ -107,11 +108,6 @@ mod arena {
     const PAGE: usize = 1 << 16;
 
     pub fn alloc(code: &[u8], set: impl Fn(&mut [u8], u64)) -> Option<*mut u8> {
-        // Cranelift on its own keeps a mapping per function there.
-        let native = crate::backend::native::enabled();
-        if !cfg!(all(target_arch = "x86_64", target_os = "linux")) && !native {
-            return None;
-        }
         #[cfg(target_arch = "aarch64")]
         if !super::icache::ready() {
             return None;

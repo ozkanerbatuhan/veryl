@@ -67,32 +67,27 @@ fn random_seed() -> u64 {
 struct TestSuiteReport {
     /// Bump on any breaking change to the report shape.
     format_version: u32,
-    /// The backend that was asked for; see `degraded_modules` for what ran.
+    /// The backend that was asked for.
     backend: String,
-    /// `kind:module` for every module that fell back AT LEAST ONCE.  Empty is
-    /// exact; non-empty is not a measure -- compare timings on `dispatch`.
+    /// `kind:module` for every module that runs a slower way than it could:
+    /// `dataflow_declined` settles all of its comb every time.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     degraded_modules: Vec<String>,
-    /// Per-module dispatch tallies for the dataflow / whole-event handles:
-    /// how many dispatches ran the requested artifact vs fell back.  Present
-    /// only for modules that held such a handle.
+    /// Modules with statements no backend compiled, which the interpreter
+    /// runs and which slow the simulation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    dispatch: Vec<DispatchReport>,
+    interpreted: Vec<InterpretedReport>,
     passed: i32,
     failed: i32,
     ignored: usize,
     tests: Vec<TestReport>,
 }
 
-/// One module's AOT-C dispatch tally; see `TestSuiteReport::dispatch`.
+/// See `TestSuiteReport::interpreted`.
 #[derive(serde::Serialize)]
-struct DispatchReport {
-    /// `kind:module`, matching the `degraded_modules` spelling.
+struct InterpretedReport {
     module: String,
-    /// Dispatches that ran the requested artifact.
-    ran: u64,
-    /// Dispatches that found it unavailable and fell back.
-    fell_back: u64,
+    statements: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -105,15 +100,15 @@ struct TestReport {
     runtime_s: f64,
     /// Simulation-only wall time: the memory preload and the cycle loop.  What
     /// the elaborated design alone determines stays out of it, whether that is
-    /// the IR build and AOT compile before the run or the per-run build inside
+    /// the IR build before the run or the per-run build inside
     /// it; `runtime_s` covers those.
     /// `None` for non-native tests and native tests that never reached execution.
     #[serde(skip_serializing_if = "Option::is_none")]
     sim_s: Option<f64>,
     /// The build work `sim_s` excludes but the run still did: constructing and
     /// initialising the simulator and deriving the testbench from the IR,
-    /// redone on every invocation even where the IR build and the AOT compile
-    /// are cached.  Diagnostic; `sim_s + derive_s` is the whole run span.
+    /// redone on every invocation even where the generated code
+    /// is cached.  Diagnostic; `sim_s + derive_s` is the whole run span.
     /// Reported whenever `sim_s` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     derive_s: Option<f64>,
@@ -270,15 +265,6 @@ fn create_wave_dumper(
     Ok(dumper.with_path(path))
 }
 
-/// A guard, so the handoff also runs when `exec` fails or panics.
-struct DetachPendingCompiles;
-
-impl Drop for DetachPendingCompiles {
-    fn drop(&mut self) {
-        veryl_simulator::backend::aot_c::detach_pending_compiles();
-    }
-}
-
 impl CmdTest {
     pub fn new(opt: OptTest) -> Self {
         Self {
@@ -294,14 +280,13 @@ impl CmdTest {
     }
 
     pub fn exec(&self, metadata: &mut Metadata) -> Result<bool> {
-        let _detach = DetachPendingCompiles;
         // A dump wants every comb word.  These passes leave the words no later
         // reader needs holding stale or initial values, so waveforms would
         // disagree with a full settle while the run still passes.  Before
         // analysis: the blocklist is computed during conv and the decisions are
         // baked into the memoised pipeline.
         if self.opt.wave {
-            veryl_simulator::backend::aot_c::force_disable_localize();
+            veryl_simulator::backend::cell_locals::force_disable();
             veryl_simulator::ir::force_disable_comb_fusion();
             veryl_simulator::ir::force_disable_field_unfuse();
             veryl_simulator::ir::force_disable_dead_var_dce();
@@ -434,31 +419,16 @@ impl CmdTest {
             metadata.test.simulator
         };
 
-        // `cc` keeps use_jit=true so Cranelift covers stmts it can't emit;
-        // --backend-validate compares every run of the code it checks, so the
-        // code has to be there from the first cycle.
         use crate::Backend;
         let validate = self.opt.backend_validate.is_some();
         let validate_stride = self.opt.backend_validate.unwrap_or(0);
-        let (use_jit, aot_c) = match self.opt.backend {
-            Backend::Interpret => (false, false),
-            Backend::Cranelift => (true, false),
-            Backend::Cc => (true, true),
-        };
+        let use_jit = matches!(self.opt.backend, Backend::Native);
         let mut config = Config {
             use_jit,
             disable_ff_opt: self.opt.disable_ff_opt,
             allow_multi_pass: self.opt.allow_multi_pass,
-            aot_c,
-            aot_c_event: aot_c,
-            aot_c_async: aot_c && !validate,
             validate: use_jit && validate,
             validate_stride,
-            // No size floor: the compile pool (emit.rs) now caps concurrent
-            // `cc`, so the old 256 flood workaround is obsolete — and a small
-            // module that runs long benefits from `cc` too.  Override with
-            // VERYL_AOT_C_MIN_STMTS to restore a floor.
-            aot_c_min_stmts: 0,
             seed: self
                 .opt
                 .seed
@@ -478,28 +448,11 @@ impl CmdTest {
             ..Config::default()
         };
         config.apply_env();
-        // Both fallbacks are otherwise silent. A statically linked build
-        // cannot load what it compiles, so a present compiler changes nothing.
-        #[cfg(not(target_family = "wasm"))]
-        if config.aot_c && !native_loading_supported() {
-            warn!(
-                "--backend cc: {}; falling back to the Cranelift JIT backend",
-                static_build_reason()
-            );
-            config.fall_back_to_cranelift();
-        } else if config.aot_c && !veryl_simulator::backend::aot_c::cc_available() {
-            warn!(
-                "--backend cc: no C compiler found (set VERYL_AOT_CC, or install cc/gcc); \
-                 falling back to the Cranelift JIT backend"
-            );
-            config.fall_back_to_cranelift();
-        }
         check_format_version(self.opt.format, self.opt.format_version)?;
         let json = matches!(self.opt.format, Format::Json);
         let backend_name = match self.opt.backend {
             Backend::Interpret => "interpret",
-            Backend::Cranelift => "cranelift",
-            Backend::Cc => "cc",
+            Backend::Native => "native",
         };
         // Native workers push concurrently, so guard the per-test results.
         let reports = std::sync::Mutex::new(Vec::<TestReport>::new());
@@ -540,7 +493,6 @@ impl CmdTest {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(pending_native.len());
-            veryl_simulator::backend::aot_c::set_sim_threads(num_threads);
             // Buffer `$display` output to keep concurrent tests from interleaving.
             // A single worker can't interleave, so stream live; `--no-capture`
             // forces streaming even in parallel.
@@ -629,7 +581,7 @@ impl CmdTest {
                                         output_buffer::enable();
                                     }
                                     // With the `profile` feature, report the build
-                                    // (IR build + conv/AOT/dlopen) vs run (Simulator::new
+                                    // (IR build + code generation) vs run (Simulator::new
                                     // + hex + cycle sim) split.  The run boundary matches
                                     // what a warm Verilator binary re-runs (model build
                                     // mtime-skipped), so the two are comparable.  Zero
@@ -808,9 +760,6 @@ impl CmdTest {
             }
             // Persist this run's per-test times for the next run's ordering.
             save_test_timings(&timings_path, &prior_timings, &fresh_timings);
-            // Per-op wide-helper call counts (no-op unless VERYL_WIDE_OP_PROFILE=1),
-            // for attributing wide-value run cost by op.
-            veryl_simulator::wide_ops::dump_wide_op_profile();
         }
 
         for (test, property) in non_native_tests {
@@ -920,13 +869,9 @@ impl CmdTest {
                 format_version: 1,
                 backend: backend_name.to_string(),
                 degraded_modules: veryl_simulator::residency::degraded_modules(),
-                dispatch: veryl_simulator::residency::dispatch_counts()
+                interpreted: veryl_simulator::residency::interpreted_statements()
                     .into_iter()
-                    .map(|(module, ran, fell_back)| DispatchReport {
-                        module,
-                        ran,
-                        fell_back,
-                    })
+                    .map(|(module, statements)| InterpretedReport { module, statements })
                     .collect(),
                 passed: success,
                 failed: failure,

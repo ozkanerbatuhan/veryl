@@ -132,14 +132,16 @@ pub enum Symbol {
     Srem,
     Pow,
     WideMul,
-    GateEnter,
-    GateExit,
     Print,
     DirtySink,
-    /// The state of the event's `n`th gate.
-    Gate(u32),
+    HierRun,
+    HierRunBatch,
+    /// The `n`th address given by who puts the code in its place.
+    Given(u32),
     /// So far into the function's `data`.
     Data(u32),
+    /// Where the function counts the runs of its blocks.
+    Counters,
 }
 
 /// A way to a block, with the values of its parameters.
@@ -339,6 +341,13 @@ impl Func {
     pub fn new_block(&mut self) -> Block {
         self.blocks.push(BlockData::default());
         Block(self.blocks.len() as u32 - 1)
+    }
+
+    /// Whether no block is there twice.
+    pub fn places_blocks_once(&self) -> bool {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut blocks = self.order.iter();
+        blocks.all(|b| !std::mem::replace(&mut seen[b.0 as usize], true))
     }
 
     /// Leaves out the blocks no path from the entry leads to.

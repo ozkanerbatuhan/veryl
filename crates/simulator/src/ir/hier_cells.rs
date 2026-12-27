@@ -13,8 +13,7 @@
 //! Each instance is a partition of the dataflow dirty buffer: its cells' dirty
 //! bits, then the input copies.
 
-use crate::backend::registry::compile_chunks_parallel;
-use crate::backend::{ChunkArtifact, CompileCtx};
+use crate::backend::ChunkArtifact;
 use crate::ir::context::Context;
 use crate::ir::deps::{StmtDeps, collect_stmt_deps};
 use crate::ir::statement::ProtoStatement;
@@ -24,9 +23,10 @@ use std::sync::Arc;
 
 struct SubCell {
     artifact: Arc<ChunkArtifact>,
-    /// The cell compiled to report whether its boundary changed, in place of
-    /// the compare around `artifact`.
-    report: Option<crate::ReportFuncPtr>,
+    /// The cell comparing its boundary with the shadow and marking the
+    /// readers of each range itself, in place of the compare around
+    /// `artifact`.
+    word: Option<Arc<ChunkArtifact>>,
     /// Later cells writing bytes this one writes, and cells reading FF bytes
     /// it writes: they rerun whenever it does.
     cowriters: Vec<u32>,
@@ -37,7 +37,7 @@ struct SubCell {
     range_consumers: Vec<Vec<u32>>,
     /// Writes FF storage or has a side effect: runs at every settle.
     always: bool,
-    /// Byte offset of this cell's boundary in the shadow the AOT-C cells keep.
+    /// Byte offset of this cell's boundary in the shadow the cells keep.
     shadow_at: u32,
 }
 
@@ -70,12 +70,16 @@ pub(crate) struct HierCells {
     /// FF bytes the cells read.
     pub(crate) ff_marked: Arc<crate::ir::opt::dataflow::Readers>,
     pub(crate) fingerprint: u64,
+    /// The plan's cell each cell is part of.
+    pub(crate) plan_cell: Vec<u32>,
+    /// Where a run leaves better cells for the next build.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) regroup: Option<Arc<crate::ir::opt::regroup::Regroup>>,
     /// A statement prints, asserts or finishes: its runs keep their order.
     pub(crate) effects: bool,
-    /// The cells as AOT-C, once compiled (see `emit_hier_template`).
-    #[cfg(not(target_family = "wasm"))]
-    aot: Option<crate::backend::aot_c::emit::AotCell>,
-    /// Dirty word where the AOT-C cells' boundary shadow starts.
+    /// Per class, whether every cell marks by itself.
+    by_words: Vec<bool>,
+    /// Dirty word where the boundary shadow starts.
     shadow_word: usize,
 }
 
@@ -83,58 +87,81 @@ pub(crate) struct HierCells {
 /// bytes cost less than another comparison, and only ever add a mark.
 const GAP: isize = 32;
 
-type Reported = (crate::ReportFuncPtr, Arc<ChunkArtifact>);
-
-/// The code of a cell whose template runs through its AOT-C module.
-unsafe extern "system" fn aot_only_cell(_: *const u8, _: *const u8, _: *mut u8, _: isize) {
-    unreachable!("a template cell ran outside its AOT-C module")
+/// The code of a cell run another way than by its `artifact`.
+unsafe extern "system" fn placeholder(_: *const u8, _: *const u8, _: *mut u8, _: isize) {
+    unreachable!("a template cell ran through its placeholder")
 }
 
-#[cfg(target_family = "wasm")]
-fn compile_reporting(
-    _config: &crate::ir::Config,
-    owned: &[Vec<ProtoStatement>],
-    _boundary: &[Vec<(isize, isize)>],
-) -> Vec<Option<Reported>> {
-    vec![None; owned.len()]
-}
-
-/// The cells whose boundary is small enough to compare inside the compiled
-/// code, compiled that way in parallel.
+/// The cells that mark by themselves; the others are left to a compare from
+/// outside, as is one logging an FF write, whose place in the log depends on
+/// the instance.
 #[cfg(not(target_family = "wasm"))]
-fn compile_reporting(
+fn compile_words(
     config: &crate::ir::Config,
+    stmts: &[ProtoStatement],
     owned: &[Vec<ProtoStatement>],
-    boundary: &[Vec<(isize, isize)>],
-) -> Vec<Option<Reported>> {
-    let one = |i: usize| -> Option<Reported> {
-        let mut b = boundary[i].clone();
-        merge(&mut b, 0);
-        if b.iter().any(|&(s, e)| s < 0 || e > i32::MAX as isize) {
-            return None;
+    subcells: &[SubCell],
+    shadow_word: usize,
+) -> Vec<Option<Arc<ChunkArtifact>>> {
+    use crate::backend::code_cache;
+    use crate::backend::jit::runtime::{CellWatch, place_words, word_cell};
+    use crate::backend::native::runs::Runs;
+    let n = owned.len();
+    let one = |i: usize| {
+        let sc = &subcells[i];
+        let ranges = sc.boundary.iter().map(|&(s, len)| {
+            let s = u32::try_from(s).ok()?;
+            Some((s, s.checked_add(len)?))
+        });
+        let boundary: Vec<(u32, u32)> = ranges.collect::<Option<_>>()?;
+        let readers: Vec<_> = sc.range_consumers.iter().map(|c| word_masks(c)).collect();
+        let watch = CellWatch {
+            boundary: &boundary,
+            consumers: &[],
+            always: false,
+            shadow: Some((&readers, (shadow_word * 8) as u32 + sc.shadow_at)),
+            on_run: &word_masks(&sc.cowriters),
+            own: (i / 64) as u32,
+        };
+        word_cell(config, &owned[i], &watch, &[], false, Runs::Unknown)
+    };
+    let shape: Vec<_> = subcells
+        .iter()
+        .map(|c| (&c.boundary, &c.range_consumers, &c.cowriters))
+        .collect();
+    let rest = (owned, shape, shadow_word, config.use_4state);
+    let key = code_cache::key("template", stmts, rest);
+    let kept = key
+        .and_then(code_cache::load)
+        .filter(|codes| codes.len() == n);
+    let codes = kept.unwrap_or_else(|| {
+        let codes = in_parallel(n, &one);
+        if let Some(key) = key {
+            code_cache::save(key, &codes.iter().map(Option::as_ref).collect::<Vec<_>>());
         }
-        let b: Vec<(u32, u32)> = b.iter().map(|&(s, e)| (s as u32, e as u32)).collect();
-        let (f, keep) = crate::backend::cranelift::runtime::build_reporting_binary(
-            config,
-            owned[i].clone(),
-            &b,
-        )?;
-        // SAFETY: the extra return value is ignored by a `FuncPtr` caller.
-        let func = unsafe { std::mem::transmute::<crate::ReportFuncPtr, crate::FuncPtr>(f) };
-        let artifact = Arc::new(ChunkArtifact {
+        codes
+    });
+    let place = |(c, body): (Option<_>, &Vec<_>)| {
+        let (func, keep) = place_words(&c?, &[], body)?;
+        Some(Arc::new(ChunkArtifact {
             func,
             keepalive: keep.map(|m| Box::new(m) as Box<dyn Send + Sync>),
             content_fp: None,
-        });
-        Some((f, artifact))
+        }))
     };
-    let n = owned.len();
+    codes.into_iter().zip(owned).map(place).collect()
+}
+
+/// `one` of every index below `n`, on several threads.
+#[cfg(not(target_family = "wasm"))]
+fn in_parallel<T: Send>(n: usize, one: &(impl Fn(usize) -> Option<T> + Sync)) -> Vec<Option<T>> {
     let threads = std::thread::available_parallelism()
         .map_or(1, |p| p.get())
-        .clamp(1, 16);
+        .clamp(1, 16)
+        .min(n);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut out: Vec<Option<Reported>> = vec![None; n];
-    let parts: Vec<Vec<(usize, Option<Reported>)>> = std::thread::scope(|sc| {
+    let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    let parts: Vec<Vec<(usize, Option<T>)>> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..threads)
             .map(|_| {
                 std::thread::Builder::new()
@@ -260,11 +287,12 @@ fn decline<T>(why: std::fmt::Arguments) -> Option<T> {
 pub(crate) fn build(
     context: &mut Context,
     stmts: &[ProtoStatement],
-    plan_cells: &[Vec<u32>],
+    plan: &crate::ir::opt::dataflow::DataflowPlan,
     class_of: &[u32],
     class_order: &[u32],
     event_written: &HashSet<isize>,
 ) -> Option<Arc<HierCells>> {
+    let plan_cells = &plan.cells[..];
     let use_4state = context.config.use_4state;
     let classes = class_order.len();
     let mut rank = vec![0u32; classes];
@@ -477,7 +505,7 @@ pub(crate) fn build(
         .map(|(_, _, ss)| ss.iter().map(|&s| stmts[s as usize].clone()).collect())
         .collect();
     let stub = Arc::new(ChunkArtifact {
-        func: aot_only_cell,
+        func: placeholder,
         keepalive: None,
         content_fp: None,
     });
@@ -492,7 +520,7 @@ pub(crate) fn build(
         cw.dedup();
         subcells.push(SubCell {
             artifact: Arc::clone(&stub),
-            report: None,
+            word: None,
             cowriters: cw,
             boundary: b.into_iter().map(|(s, e)| (s, (e - s) as u32)).collect(),
             range_consumers,
@@ -524,48 +552,17 @@ pub(crate) fn build(
         sc.shadow_at = shadow_bytes;
         shadow_bytes += sc.boundary.iter().map(|&(_, len)| len).sum::<u32>();
     }
-    #[cfg(not(target_family = "wasm"))]
-    let aot = if context.config.aot_c && !use_4state {
-        compile_template(
-            &context.config,
-            &owned,
-            &subcells,
-            &class_range,
-            &always_bits,
-            shadow_word,
-        )
-    } else {
-        None
-    };
-    // A module already in the cache runs every class from the start, so the
-    // cells need no code of their own.
-    #[cfg(not(target_family = "wasm"))]
-    let aot_loaded = aot.as_ref().is_some_and(|c| c.get().is_some());
-    #[cfg(target_family = "wasm")]
-    let aot_loaded = false;
-    if !aot_loaded {
-        let reports = if use_4state {
-            vec![None; n]
-        } else {
-            compile_reporting(&context.config, &owned, &boundary)
-        };
-        let rest: Vec<usize> = (0..n).filter(|&i| reports[i].is_none()).collect();
-        let groups: Vec<&[ProtoStatement]> = rest.iter().map(|&i| owned[i].as_slice()).collect();
-        let compiled = {
-            let ctx = CompileCtx {
-                config: &context.config,
-                use_4state,
-                contains_compiled_block: false,
-                df_marks: None,
-            };
-            compile_chunks_parallel(&mut context.backends, &ctx, &groups)
-        };
-        for (i, r) in reports.into_iter().enumerate() {
-            if let Some((f, artifact)) = r {
-                subcells[i].report = Some(f);
-                subcells[i].artifact = artifact;
+    {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let words = compile_words(&context.config, stmts, &owned, &subcells, shadow_word);
+            for (sc, a) in subcells.iter_mut().zip(words) {
+                sc.word = a;
             }
         }
+        let rest: Vec<usize> = (0..n).filter(|&i| subcells[i].word.is_none()).collect();
+        let groups: Vec<&[ProtoStatement]> = rest.iter().map(|&i| owned[i].as_slice()).collect();
+        let compiled = context.compiler.groups(&groups);
         for (&i, a) in rest.iter().zip(compiled) {
             let Some(a) = a else {
                 return decline(format_args!(
@@ -577,8 +574,8 @@ pub(crate) fn build(
         }
         if crate::ir::hier::diag() {
             eprintln!(
-                "[hier] cells: {n}, {} report their boundary change",
-                n - rest.len()
+                "[hier] cells: {n}, {} mark by themselves",
+                subcells.iter().filter(|s| s.word.is_some()).count(),
             );
         }
     }
@@ -591,6 +588,13 @@ pub(crate) fn build(
     class_of.hash(&mut h);
     class_order.hash(&mut h);
     Some(Arc::new(HierCells {
+        by_words: class_range
+            .iter()
+            .map(|&(lo, hi)| {
+                let mut cells = subcells[lo as usize..hi as usize].iter();
+                cells.all(|c| c.word.is_some())
+            })
+            .collect(),
         subcells,
         class_range,
         class_ext,
@@ -602,9 +606,13 @@ pub(crate) fn build(
         comb_marked,
         ff_marked,
         fingerprint: h.finish(),
-        effects: stmts.iter().any(crate::ir::opt::owners::has_side_effects),
+        plan_cell: parts.iter().map(|p| p.1).collect(),
         #[cfg(not(target_family = "wasm"))]
-        aot,
+        regroup: plan
+            .regroup
+            .as_ref()
+            .map(|r| Arc::new(r.in_parts(class_of))),
+        effects: stmts.iter().any(crate::ir::opt::owners::has_side_effects),
         shadow_word,
     }))
 }
@@ -623,61 +631,10 @@ fn word_masks(cells: &[u32]) -> Vec<(u32, u64)> {
     out
 }
 
-/// The cells as one AOT-C module, compiled in the background.
-#[cfg(not(target_family = "wasm"))]
-fn compile_template(
-    config: &crate::ir::Config,
-    owned: &[Vec<ProtoStatement>],
-    subcells: &[SubCell],
-    class_range: &[(u32, u32)],
-    always_bits: &[u64],
-    shadow_word: usize,
-) -> Option<crate::backend::aot_c::emit::AotCell> {
-    use crate::backend::aot_c::emit::{TemplateCell, prepare_hier_template};
-    let mut cells = Vec::with_capacity(subcells.len());
-    for (sc, stmts) in subcells.iter().zip(owned) {
-        let mut boundary = Vec::with_capacity(sc.boundary.len());
-        for &(s, len) in &sc.boundary {
-            let s = u32::try_from(s).ok()?;
-            boundary.push((s, s.checked_add(len)?));
-        }
-        cells.push(TemplateCell {
-            stmts: stmts.iter().collect(),
-            boundary,
-            on_change: sc.range_consumers.iter().map(|c| word_masks(c)).collect(),
-            on_run: word_masks(&sc.cowriters),
-        });
-    }
-    let cell = prepare_hier_template(
-        &cells,
-        class_range,
-        always_bits,
-        shadow_word,
-        config.aot_c_async,
-    );
-    if crate::ir::hier::diag() {
-        eprintln!(
-            "[hier] AOT-C cells: {}",
-            if cell.is_some() {
-                "emitted"
-            } else {
-                "declined"
-            }
-        );
-    }
-    cell
-}
-
 impl HierCells {
-    /// Whether the AOT-C cells have loaded.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn aot_landed(&self) -> bool {
-        self.aot.as_ref().is_some_and(|c| c.get().is_some())
-    }
-
-    #[cfg(target_family = "wasm")]
-    pub(crate) fn aot_landed(&self) -> bool {
-        false
+    /// Whether no cell of the class writes the log the instances share.
+    fn off_log(&self, class: u32) -> bool {
+        self.by_words[class as usize]
     }
 
     /// A compiled cell of the class, standing in for the class block's
@@ -733,8 +690,7 @@ pub struct HierClassRun {
     /// Whether the class compares the inputs its parent writes; off once
     /// the parent's own cells mark the readers of what they store.
     pub(crate) compare_inputs: bool,
-    /// Whether this instance's shadow of the class's AOT-C cells holds their
-    /// boundary values.
+    /// Whether this instance's shadow of the class holds boundary values.
     pub(crate) primed: std::cell::Cell<bool>,
 }
 
@@ -779,6 +735,29 @@ pub(crate) fn check_enabled() -> bool {
 }
 
 impl HierClassRun {
+    /// Fills the shadow before its first use: the boundary bytes hold what
+    /// each cell last wrote, or what an event stored after it and marked the
+    /// readers of.
+    fn prime(&self) {
+        if self.primed.replace(true) {
+            return;
+        }
+        let cells = &*self.cells;
+        let (lo, hi) = cells.class_range[self.class as usize];
+        for sc in &cells.subcells[lo as usize..hi as usize] {
+            let mut at = sc.shadow_at as usize;
+            for &(s, len) in &sc.boundary {
+                // SAFETY: the instance's boundary, and its partition's shadow.
+                unsafe {
+                    let shadow = self.bits.add(cells.shadow_word) as *mut u8;
+                    let from = self.comb.offset(s);
+                    std::ptr::copy_nonoverlapping(from, shadow.add(at), len as usize);
+                }
+                at += len as usize;
+            }
+        }
+    }
+
     /// # Safety
     /// The pointers address this instance's live buffers.
     pub(crate) unsafe fn run(&self) {
@@ -808,105 +787,177 @@ impl HierClassRun {
         }
         let (lo, hi) = cells.class_range[self.class as usize];
         let force = FORCE_ALL.with(|f| f.get());
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(m) = cells.aot.as_ref().and_then(|c| c.get()) {
-            let shadow = unsafe { bits.add(cells.shadow_word) as *mut u8 };
-            if !self.primed.get() {
-                // The boundary bytes hold what each cell last wrote, or what
-                // an event stored after it and marked the readers of.
-                for sc in &cells.subcells[lo as usize..hi as usize] {
-                    let mut at = sc.shadow_at as usize;
-                    for &(s, len) in &sc.boundary {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                self.comb.offset(s),
-                                shadow.add(at),
-                                len as usize,
-                            )
-                        };
-                        at += len as usize;
-                    }
-                }
-                self.primed.set(true);
-            }
-            let mode = ((self.class as usize) << 1) | force as usize;
-            unsafe {
-                (m.func)(self.ff, self.comb, mode as *mut u8, bits as isize);
-            }
-            return;
-        }
+        self.prime();
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             if lo == hi {
                 return;
             }
             for w in lo as usize / 64..=(hi as usize - 1) / 64 {
-                let first = (w * 64).max(lo as usize) - w * 64;
-                let last = ((w + 1) * 64).min(hi as usize) - w * 64;
-                let in_class = (u64::MAX >> (64 - (last - first))) << first;
-                let pending_always = if force {
-                    u64::MAX
-                } else {
-                    cells.always_bits[w]
-                };
-                // Cells left to visit in this word, in order: a cell marking
-                // an earlier one leaves it for the next run.
-                let mut ahead = in_class;
-                loop {
-                    // SAFETY: `w` is inside the partition's bit words.
-                    let word = unsafe { &mut *bits.add(w) };
-                    let pending = (*word | pending_always) & ahead;
-                    if pending == 0 {
-                        break;
+                // SAFETY: as this function's.
+                unsafe { self.run_word(w, force, &mut scratch) };
+            }
+        });
+    }
+
+    /// Runs the class's cells in dirty word `w`.
+    ///
+    /// # Safety
+    /// As `run`, and the class has cells in `w`.
+    unsafe fn run_word(&self, w: usize, force: bool, scratch: &mut Vec<u8>) {
+        let cells = &*self.cells;
+        let bits = self.bits;
+        let mark = |k: u32| unsafe {
+            *bits.add(k as usize / 64) |= 1u64 << (k % 64);
+        };
+        let (lo, hi) = cells.class_range[self.class as usize];
+        let first = (w * 64).max(lo as usize) - w * 64;
+        let last = ((w + 1) * 64).min(hi as usize) - w * 64;
+        let in_class = (u64::MAX >> (64 - (last - first))) << first;
+        let pending_always = if force {
+            u64::MAX
+        } else {
+            cells.always_bits[w]
+        };
+        // Cells left to visit in this word, in order: a cell marking
+        // an earlier one leaves it for the next run.
+        let mut ahead = in_class;
+        loop {
+            // SAFETY: `w` is inside the partition's bit words.
+            let word = unsafe { &mut *bits.add(w) };
+            let pending = (*word | pending_always) & ahead;
+            if pending == 0 {
+                break;
+            }
+            let bit = pending.isolate_lowest_one();
+            ahead &= !(bit | (bit - 1));
+            *word &= !bit;
+            let k = w * 64 + bit.trailing_zeros() as usize;
+            let sc = &cells.subcells[k];
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(c) = &sc.word {
+                use crate::backend::jit::runtime::call_cell;
+                *word |=
+                    unsafe { call_cell(c.func, self.ff, self.comb, self.log_buf, bits as isize) };
+                continue;
+            }
+            scratch.clear();
+            for &(s, len) in &sc.boundary {
+                scratch.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(self.comb.offset(s), len as usize)
+                });
+            }
+            unsafe {
+                (sc.artifact.func)(self.ff, self.comb, self.log_buf, self.ff_delta);
+            }
+            let mut pos = 0usize;
+            let mut changed = false;
+            for &(s, len) in &sc.boundary {
+                if !unsafe { same(self.comb.offset(s), scratch.as_ptr().add(pos), len as usize) } {
+                    changed = true;
+                    break;
+                }
+                pos += len as usize;
+            }
+            if changed {
+                for &c in &sc.consumers {
+                    mark(c);
+                }
+            }
+            for &c in &sc.cowriters {
+                mark(c);
+            }
+        }
+    }
+}
+
+/// What the instances of one template run, for better cells.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct Record {
+    cells: Arc<HierCells>,
+    of: crate::ir::opt::regroup::Recorder,
+    /// The first dirty word of each instance.
+    words: Vec<u32>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn records(runs: &Runs, layout: &crate::ir::opt::dataflow::CellLayout) -> Vec<Record> {
+    let mut found: Vec<(Arc<HierCells>, Vec<u32>)> = Vec::new();
+    for run in runs.iter().flatten() {
+        let at = found.iter().position(|(c, _)| Arc::ptr_eq(c, &run.cells));
+        let at = at.unwrap_or_else(|| {
+            found.push((run.cells.clone(), Vec::new()));
+            found.len() - 1
+        });
+        found[at].1.push(run.partition);
+    }
+    let record = |(cells, mut of): (Arc<HierCells>, Vec<u32>)| {
+        of.sort_unstable();
+        of.dedup();
+        let of: Option<Vec<_>> = of
+            .iter()
+            .map(|&p| layout.hier_partition(p as usize))
+            .collect();
+        let of = of?;
+        let at = of.iter().map(|p| (p.ff_base, p.comb_base)).collect();
+        let regroup = cells.regroup.clone()?;
+        Some(Record {
+            of: crate::ir::opt::regroup::Recorder::new(regroup, at, &[]),
+            words: of.iter().map(|p| p.word_base).collect(),
+            cells,
+        })
+    };
+    found.into_iter().filter_map(record).collect()
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Record {
+    /// Called before every settle, with the dirty words when they can be
+    /// relied on.
+    pub(crate) fn settling(&mut self, dirty: Option<&Vec<u64>>) {
+        let base = self.words[self.of.instance()] as usize;
+        let cells = &self.cells;
+        self.of.settling(|to| {
+            let Some(dirty) = dirty else { return };
+            for w in 0..cells.bit_words {
+                let mut left = dirty[base + w];
+                while left != 0 {
+                    let k = w * 64 + left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    let c = cells.plan_cell[k] as usize;
+                    if to.len() <= c / 64 {
+                        to.resize(c / 64 + 1, 0);
                     }
-                    let bit = pending.isolate_lowest_one();
-                    ahead &= !(bit | (bit - 1));
-                    *word &= !bit;
-                    let k = w * 64 + bit.trailing_zeros() as usize;
-                    let sc = &cells.subcells[k];
-                    if let Some(f) = sc.report {
-                        if unsafe { f(self.ff, self.comb, self.log_buf, self.ff_delta) } != 0 {
-                            for &c in &sc.consumers {
-                                mark(c);
-                            }
-                        }
-                        for &c in &sc.cowriters {
-                            mark(c);
-                        }
-                        continue;
-                    }
-                    scratch.clear();
-                    for &(s, len) in &sc.boundary {
-                        scratch.extend_from_slice(unsafe {
-                            std::slice::from_raw_parts(self.comb.offset(s), len as usize)
-                        });
-                    }
-                    unsafe {
-                        (sc.artifact.func)(self.ff, self.comb, self.log_buf, self.ff_delta);
-                    }
-                    let mut pos = 0usize;
-                    let mut changed = false;
-                    for &(s, len) in &sc.boundary {
-                        if !unsafe {
-                            same(self.comb.offset(s), scratch.as_ptr().add(pos), len as usize)
-                        } {
-                            changed = true;
-                            break;
-                        }
-                        pos += len as usize;
-                    }
-                    if changed {
-                        for &c in &sc.consumers {
-                            mark(c);
-                        }
-                    }
-                    for &c in &sc.cowriters {
-                        mark(c);
-                    }
+                    to[c / 64] |= 1 << (c % 64);
                 }
             }
         });
     }
+
+    /// Called after every settle.
+    pub(crate) fn settled(&mut self, comb: &[u8], ff: &[u8]) {
+        self.of.settled(comb, ff);
+        if let Some((samples, _)) = self.of.take_due()
+            && let Some(regroup) = self.cells.regroup.clone()
+        {
+            let leave = move || {
+                let _ = regroup.better(&samples, None);
+            };
+            // A run that ends first leaves nothing.
+            let thread = crate::ir::opt::cell_swap::beside_the_run(leave);
+            if self.of.waits() {
+                let _ = thread.map(|t| t.join());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Class runs that went together with others on this thread.
+    pub(crate) static BATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Class runs handed to the pool from this thread.
+    pub(crate) static POOLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -918,7 +969,7 @@ thread_local! {
 }
 
 /// Make `runs` the class runs compiled cells reach through
-/// `veryl_aot_hier_run` until the next call.
+/// `hier_run` until the next call.
 pub(crate) fn set_active(runs: *const Runs) {
     ACTIVE.with(|a| a.set(runs));
 }
@@ -927,7 +978,7 @@ pub(crate) fn set_active(runs: *const Runs) {
 ///
 /// # Safety
 /// The runs `set_active` installed must be alive and hold `run`.
-pub unsafe extern "C" fn veryl_aot_hier_run(run: u32) {
+pub unsafe extern "C" fn hier_run(run: u32) {
     let runs = ACTIVE.with(|a| a.get());
     debug_assert!(!runs.is_null(), "a hierarchy class ran outside a settle");
     let runs = unsafe { &*runs };
@@ -972,49 +1023,35 @@ unsafe fn run_each(runs: &[*const HierClassRun], force: bool) {
 }
 
 /// Independent instances of one class traverse a dirty word together so its
-/// cell functions stay hot across instances.
+/// cell functions stay hot across instances: `false` where they cannot.
 #[cfg(not(target_family = "wasm"))]
 unsafe fn run_template_batch(runs: &[*const HierClassRun], force: bool) -> bool {
-    use crate::backend::aot_c::emit::TemplateInstance;
     let Some(&first) = runs.first().filter(|_| runs.len() > 1) else {
         return false;
     };
     let first = unsafe { &*first };
-    let Some(batch) = first
-        .cells
-        .aot
-        .as_ref()
-        .and_then(|m| m.get())
-        .and_then(|m| m.template_batch)
-    else {
-        return false;
-    };
-    let mut instances = smallvec::SmallVec::<[TemplateInstance; 16]>::new();
+    let (lo, hi) = first.cells.class_range[first.class as usize];
     for &run in runs {
         let run = unsafe { &*run };
-        if run.compare_inputs
-            || !run.primed.get()
-            || run.class != first.class
-            || !Arc::ptr_eq(&run.cells, &first.cells)
+        if run.compare_inputs || run.class != first.class || !Arc::ptr_eq(&run.cells, &first.cells)
         {
             return false;
         }
-        instances.push(TemplateInstance {
-            ff: run.ff,
-            comb: run.comb,
-            dirty: run.bits,
-        });
     }
-    let (lo, hi) = first.cells.class_range[first.class as usize];
-    unsafe {
-        batch(
-            instances.as_ptr(),
-            instances.len(),
-            lo,
-            hi,
-            u32::from(force),
-        )
-    };
+    for &run in runs {
+        unsafe { (*run).prime() };
+    }
+    #[cfg(test)]
+    BATCHED.set(BATCHED.get() + runs.len());
+    if lo == hi {
+        return true;
+    }
+    let mut scratch = Vec::new();
+    for w in lo as usize / 64..=(hi as usize - 1) / 64 {
+        for &run in runs {
+            unsafe { (*run).run_word(w, force, &mut scratch) };
+        }
+    }
     true
 }
 
@@ -1022,65 +1059,69 @@ unsafe fn run_template_batch(runs: &[*const HierClassRun], force: bool) -> bool 
 /// at once; each run's own cell then skips it.
 ///
 /// # Safety
-/// As `veryl_aot_hier_run`, for each of the runs.
-pub unsafe extern "C" fn veryl_aot_hier_run_batch(n: u32, run_ids: *const u32) {
+/// As `hier_run`, for each of the runs.
+pub unsafe extern "C" fn hier_run_batch(n: u32, run_ids: *const u32) {
     let all = unsafe { &*ACTIVE.with(|a| a.get()) };
     let ids = unsafe { std::slice::from_raw_parts(run_ids, n as usize) };
+    let force = FORCE_ALL.with(|f| f.get());
+    let pool = crate::sim_threads::pool();
     let mut parallel = BATCH_RUNS.with(|b| std::mem::take(&mut *b.borrow_mut()));
     parallel.clear();
+    let mut here = smallvec::SmallVec::<[*const HierClassRun; 16]>::new();
     for &id in ids {
         let run = all[id as usize]
             .as_ref()
             .expect("a compiled call names a class run the module lacks");
-        // Only AOT-C cells keep off the shared write log; any other run goes
-        // here, on this thread.
-        if run.cells.aot_landed() {
+        // A run that writes the shared log stays on this thread.
+        if pool.is_some() && run.cells.off_log(run.class) {
             parallel.push(run as *const HierClassRun);
         } else {
-            unsafe { run.run() };
+            here.push(run);
         }
     }
-    let force = FORCE_ALL.with(|f| f.get());
     // On threads, one run per task: the instances' work is too uneven for a
     // class's runs to keep together.  The largest classes go first so the
     // last tasks to finish are short ones.
-    let pooled = crate::sim_threads::pool()
-        .filter(|_| parallel.len() > 1)
-        .and_then(|pool| {
-            parallel.sort_by_key(|&r| {
-                // SAFETY: as the caller's.
-                let r = unsafe { &*r };
-                let (lo, hi) = r.cells.class_range[r.class as usize];
-                std::cmp::Reverse(hi - lo)
-            });
-            let runs = crate::sim_threads::Shared::new(parallel.as_slice());
-            pool.run(
-                parallel.len(),
-                // SAFETY: the runs address buffers of the settle that waits here.
-                &|i, _| unsafe { run_each(&runs.get()[i..=i], force) },
-                || (),
-            )
-        });
-    if pooled.is_none() {
-        // The runs are independent, so the instances of one class may go
-        // together whatever templates the batch mixes.
+    let pooled = pool.filter(|_| parallel.len() > 1).and_then(|pool| {
         parallel.sort_by_key(|&r| {
             // SAFETY: as the caller's.
             let r = unsafe { &*r };
-            (Arc::as_ptr(&r.cells), r.class)
+            let (lo, hi) = r.cells.class_range[r.class as usize];
+            std::cmp::Reverse(hi - lo)
         });
-        for group in parallel.chunk_by(|&a, &b| {
-            // SAFETY: as the caller's.
-            let (a, b) = unsafe { (&*a, &*b) };
-            Arc::ptr_eq(&a.cells, &b.cells) && a.class == b.class
-        }) {
-            #[cfg(not(target_family = "wasm"))]
-            let batched = unsafe { run_template_batch(group, force) };
-            #[cfg(target_family = "wasm")]
-            let batched = false;
-            if !batched {
-                unsafe { run_each(group, force) };
-            }
+        let runs = crate::sim_threads::Shared::new(parallel.as_slice());
+        pool.run(
+            parallel.len(),
+            // SAFETY: the runs address buffers of the settle that waits here.
+            &|i, _| unsafe { run_each(&runs.get()[i..=i], force) },
+            || (),
+        )
+    });
+    #[cfg(test)]
+    if pooled.is_some() {
+        POOLED.set(POOLED.get() + parallel.len());
+    }
+    if pooled.is_none() {
+        here.extend_from_slice(&parallel);
+    }
+    // The runs are independent, so the instances of one class may go together
+    // whatever templates the batch mixes.
+    here.sort_by_key(|&r| {
+        // SAFETY: as the caller's.
+        let r = unsafe { &*r };
+        (Arc::as_ptr(&r.cells), r.class)
+    });
+    for group in here.chunk_by(|&a, &b| {
+        // SAFETY: as the caller's.
+        let (a, b) = unsafe { (&*a, &*b) };
+        Arc::ptr_eq(&a.cells, &b.cells) && a.class == b.class
+    }) {
+        #[cfg(not(target_family = "wasm"))]
+        let batched = unsafe { run_template_batch(group, force) };
+        #[cfg(target_family = "wasm")]
+        let batched = false;
+        if !batched {
+            unsafe { run_each(group, force) };
         }
     }
     PRE_RAN.with(|p| {
@@ -1133,6 +1174,76 @@ pub(crate) fn assign_partitions(
     }
     (out, index)
 }
+
+/// Cells holding one class call each, batched by their first cell: a later
+/// call of the same class joins when no cell from the first one on marks it
+/// and no other class of its instance runs in between, so it can run before
+/// the first one's cell compares its outputs.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn call_batches(
+    cells: &[Vec<&ProtoStatement>],
+    plan: &crate::ir::opt::dataflow::DataflowPlan,
+) -> HashMap<usize, Vec<BatchCall>> {
+    let call = |k: usize| match cells[k][..] {
+        [ProtoStatement::CompiledBlock(cb)] => cb
+            .hier
+            .as_ref()
+            .filter(|h| !h.cells.effects)
+            .map(|h| (k, h.class, cb.comb_delta_bytes, h.cells.fingerprint, h.run)),
+        _ => None,
+    };
+    let calls: Vec<BatchCall> = (0..cells.len()).filter_map(call).collect();
+    let is_call: HashSet<usize> = calls.iter().map(|c| c.0).collect();
+    let mut markers: HashMap<usize, Vec<usize>> = HashMap::default();
+    for (c, list) in plan.consumers.iter().enumerate() {
+        for &(w, m) in list {
+            let mut bits = m;
+            while bits != 0 {
+                let to = w as usize * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if is_call.contains(&to) {
+                    markers.entry(to).or_default().push(c);
+                }
+            }
+        }
+    }
+    let mut by_class: HashMap<u32, Vec<BatchCall>> = HashMap::default();
+    for &c in &calls {
+        by_class.entry(c.1).or_default().push(c);
+    }
+    let mut out: HashMap<usize, Vec<BatchCall>> = HashMap::default();
+    for list in by_class.into_values() {
+        let mut members = vec![list[0]];
+        for &member in &list[1..] {
+            let (leader, k) = (members[0].0, member.0);
+            // The instance's other classes pass values inside the template,
+            // which the parent's marks do not show.
+            let marked = markers
+                .get(&k)
+                .is_some_and(|m| m.iter().any(|&c| leader <= c && c < k))
+                || calls
+                    .iter()
+                    .any(|&(c, _, d, t, _)| leader <= c && c < k && (d, t) == (member.2, member.3));
+            if marked {
+                if members.len() > 1 {
+                    out.insert(leader, std::mem::take(&mut members));
+                }
+                members = vec![member];
+            } else {
+                members.push(member);
+            }
+        }
+        if members.len() > 1 {
+            out.insert(members[0].0, members);
+        }
+    }
+    out
+}
+
+/// A class call batched with others: its cell, class, comb delta, template
+/// fingerprint and run number.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) type BatchCall = (usize, u32, isize, u64, u32);
 
 #[cfg(test)]
 mod tests {

@@ -1,13 +1,13 @@
 //! The chunked comb settle, compiled when something first runs it.
 //!
 //! A module settling through its dataflow cells needs the chunks only for
-//! the whole-settle mode and the settle checks, which most runs never reach,
-//! while compiling them costs about as much as compiling the cells.
+//! the settle checks, which most runs never reach, while compiling them costs
+//! about as much as compiling the cells.
 
-use super::Config;
-use super::module::{batch_compiled_statements, compile_pieces};
+use super::module::{batch_compiled_statements, jit_chunk_size};
 use super::statement::{ProtoStatement, ProtoStatements, Statement};
-use crate::backend::registry::{BackendRegistry, ChunkArtifactCache};
+use crate::backend::Compiler;
+use crate::backend::chunk::Helpers;
 use std::cell::OnceCell;
 use std::sync::{Arc, OnceLock};
 
@@ -15,24 +15,20 @@ use std::sync::{Arc, OnceLock};
 /// for every test sharing the pipeline.
 pub struct CombCode {
     stmts: Arc<Vec<ProtoStatement>>,
-    config: Config,
-    chunk_cache: ChunkArtifactCache,
-    /// See `compile_pieces`.
-    helpers: bool,
+    compiler: Compiler,
+    helpers: Helpers,
     blocks: OnceLock<ProtoStatements>,
 }
 
 impl CombCode {
     pub(crate) fn new(
         stmts: Arc<Vec<ProtoStatement>>,
-        config: Config,
-        chunk_cache: ChunkArtifactCache,
-        helpers: bool,
+        compiler: Compiler,
+        helpers: Helpers,
     ) -> Self {
         Self {
             stmts,
-            config,
-            chunk_cache,
+            compiler,
             helpers,
             blocks: OnceLock::new(),
         }
@@ -40,18 +36,9 @@ impl CombCode {
 
     pub fn blocks(&self) -> &ProtoStatements {
         self.blocks.get_or_init(|| {
-            let mut backends = BackendRegistry::for_config(&self.config);
-            backends.chunk_cache = Arc::clone(&self.chunk_cache);
             // Nested compiled blocks may write comb storage between loads.
-            let mut pieces = compile_pieces(
-                &mut backends,
-                &self.config,
-                None,
-                vec![self.stmts.to_vec()],
-                true,
-                self.helpers,
-            );
-            ProtoStatements(pieces.pop().unwrap_or_default())
+            let (stmts, size) = (self.stmts.to_vec(), jit_chunk_size());
+            ProtoStatements(self.compiler.chunks(stmts, size, self.helpers))
         })
     }
 }

@@ -1,12 +1,10 @@
 use crate::HashMap;
 use crate::HashSet;
-use crate::backend::{BackendRegistry, ChunkArtifact};
+use crate::backend::Compiler;
 use crate::ir::Config;
 use crate::ir::ProtoStatement;
 use crate::ir::VarId;
 use crate::ir::VariableMeta;
-use crate::ir::event::Event;
-use crate::ir::statement::StmtDep;
 use crate::ir::variable::VarOffset;
 use crate::simulator_error::SimulatorError;
 use std::sync::Arc;
@@ -71,31 +69,6 @@ impl ScopeContext {
     }
 }
 
-/// Cached compiled chunk + variable offsets it reads/writes (for
-/// dependency analysis).  `artifact` is shared so cache hits clone the
-/// `Arc` rather than duplicating the keepalive.
-pub struct CachedChunk {
-    pub artifact: Arc<ChunkArtifact>,
-    pub input_offsets: Vec<VarOffset>,
-    pub output_offsets: Vec<VarOffset>,
-    /// Canonical (current) offsets for FF variables written by this function.
-    pub ff_canonical_offsets: Vec<isize>,
-    pub stmt_deps: Arc<Vec<StmtDep>>,
-    /// Originals before JIT compilation; cache hits expand from these
-    /// for fine-grained dependency analysis with offset deltas applied.
-    pub original_stmts: Arc<Vec<ProtoStatement>>,
-}
-
-/// Cache entry for a module type's compiled internal logic.  Stores
-/// the reference ff/comb start offsets so instances compute a delta
-/// to reuse the same compiled code.
-pub struct ChunkCacheEntry {
-    pub ref_ff_start_bytes: isize,
-    pub ref_comb_start_bytes: isize,
-    pub event_funcs: HashMap<Event, CachedChunk>,
-    pub comb_func: Option<CachedChunk>,
-}
-
 #[derive(Default)]
 pub struct Context {
     pub config: Config,
@@ -103,14 +76,12 @@ pub struct Context {
     pub ff_total_bytes: usize,
     pub comb_total_bytes: usize,
     pub pending_statements: Vec<ProtoStatement>,
-    /// Keyed by `Arc<Component>` pointer so that distinct parameter
-    /// specializations (distinct `Arc`s from the analyzer) do not collide.
-    pub chunk_cache: HashMap<*const air::Component, ChunkCacheEntry>,
-    /// `peeled_declarations` of each instantiated component, keyed as
-    /// `chunk_cache` is, so identical instances peel once.
+    /// `peeled_declarations` of each instantiated component, so identical
+    /// instances peel once.  Keyed by the `Arc`'s address: the analyzer gives
+    /// each parameter specialization its own.
     pub peel_cache: HashMap<*const air::Component, Option<Vec<air::Declaration>>>,
     /// Each instantiated component's functions after `lower_function_loops`,
-    /// keyed as `chunk_cache` is, so identical instances lower once; `None`
+    /// keyed as `peel_cache` is, so identical instances lower once; `None`
     /// when lowering changed nothing and the component's own map serves.
     pub lowered_functions: HashMap<*const air::Component, Option<HashMap<VarId, air::Function>>>,
     /// `nested_tb::has_testbench` of each instantiated component.
@@ -144,8 +115,7 @@ pub struct Context {
     /// Shared only by builds in the same `BuildSession`.
     pub(crate) dut_reuse: Arc<crate::backend::inst::DutReuseCache>,
     pub(crate) comb_cache: Arc<super::comb_pipeline_cache::CombPipelineCache>,
-    /// Populated from `Config`.  Empty → interpreter-only.
-    pub backends: BackendRegistry,
+    pub compiler: Compiler,
     /// See `alloc_internal_event_id`.
     pub internal_event_ids_allocated: u32,
     /// Per-call-site copies of a function's comb scratch, as

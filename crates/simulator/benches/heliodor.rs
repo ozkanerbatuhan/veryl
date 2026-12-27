@@ -87,7 +87,7 @@ fn criterion_benchmark(c: &mut Criterion) {
 
     let air_ir = analyze_heliodor(&root);
 
-    // `veryl test --backend cranelift` with heliodor's async-low reset. The cc
+    // `veryl test --backend native` with heliodor's async-low reset. The cc
     // backend is left out: its C compiler runs in a child process, which the
     // CodSpeed instruments don't follow.
     let config = Config {
